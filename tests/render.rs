@@ -19,6 +19,7 @@ struct Screen {
     pixels: Vec<u8>,
     width: usize,
     link: Option<(Point, Point)>,
+    color_code: bool,
 }
 
 const PAD: usize = 8;
@@ -34,6 +35,7 @@ impl Screen {
             pixels: Vec::new(),
             width: 0,
             link: None,
+            color_code: true,
         }
     }
 
@@ -49,6 +51,7 @@ impl Screen {
             marked,
             padding: (PAD as f32, PAD as f32),
             link: self.link,
+            color_code: self.color_code,
         };
         let (cw, ch) = (
             self.renderer.fonts.cell_width,
@@ -190,6 +193,21 @@ fn dead_keys_show_at_the_cursor() {
     s.draw(0.75, true, "´");
     assert_ne!(before, s.cell(0, 0));
     assert!(s.has(0, 0, Theme::GLAS.fg), "underlined");
+}
+
+#[test]
+fn code_in_nano_gets_the_colors_of_the_theme() {
+    let mut s = Screen::new(50, 8);
+    s.feed("\x1b[?1049h\x1b[H\x1b[7m  UW PICO 5.09    File: a.c   \x1b[m\x1b[?25l");
+    s.feed("\x1b[3H\"█\x1b[31m█\x1b[m\x1b[7m█\x1b[m\" █");
+    s.draw(0.75, true, "");
+    assert!(s.has(1, 2, Theme::GLAS.ansi[2]));
+    assert!(s.has(2, 2, Theme::GLAS.ansi[1]), "has its own color");
+    assert!(!s.has(3, 2, Theme::GLAS.ansi[2]), "selected in nano");
+    assert!(s.has(6, 2, Theme::GLAS.fg), "not a string");
+    s.color_code = false;
+    s.draw(0.75, true, "");
+    assert!(s.has(1, 2, Theme::GLAS.fg));
 }
 
 #[test]

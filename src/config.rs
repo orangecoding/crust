@@ -79,6 +79,10 @@ pub struct Settings {
     pub restore_tabs: bool,
     /// Whether a tab that needs the user may show a message while nobody is looking.
     pub notify: bool,
+    /// Whether to ask before closing a tab in which a program is running.
+    pub confirm_close: bool,
+    /// Whether code in vi and nano gets colors.
+    pub color_code: bool,
     pub animation: Animation,
     /// How long each animation takes in seconds, in the order of `Animation::ALL`. What suits a
     /// fade is far too short for a black hole, so every one has its own.
@@ -102,6 +106,8 @@ impl Default for Settings {
             start_at_login: true,
             restore_tabs: true,
             notify: true,
+            confirm_close: true,
+            color_code: true,
             animation: Animation::default(),
             durations: Animation::ALL.map(Animation::usual_duration),
             hotkey: None,
@@ -177,6 +183,8 @@ impl Settings {
             start_at_login: switch("startAtLogin"),
             restore_tabs: switch("restoreTabs"),
             notify: switch("notify"),
+            confirm_close: switch("confirmClose"),
+            color_code: switch("colorCode"),
             animation: text("animation")
                 .and_then(|a| Animation::from_name(&a))
                 .unwrap_or_default(),
@@ -216,6 +224,8 @@ impl Settings {
             ("startAtLogin", self.start_at_login),
             ("restoreTabs", self.restore_tabs),
             ("notify", self.notify),
+            ("confirmClose", self.confirm_close),
+            ("colorCode", self.color_code),
         ] {
             prefs.setBool_forKey(on, &NSString::from_str(key));
         }
@@ -256,6 +266,8 @@ mod tests {
             start_at_login: false,
             restore_tabs: false,
             notify: false,
+            confirm_close: false,
+            color_code: false,
             animation: Animation::BlackHole,
             durations: [0.0, 0.3, 2.5, 1.0],
             hotkey: Some(Hotkey {
@@ -283,6 +295,8 @@ mod tests {
             "startAtLogin",
             "restoreTabs",
             "notify",
+            "confirmClose",
+            "colorCode",
             "animation",
             "blackHoleDuration",
         ] {
@@ -290,6 +304,7 @@ mod tests {
         }
         let old = Settings::load(&prefs).unwrap();
         assert!(old.start_at_login && old.restore_tabs && old.notify);
+        assert!(old.confirm_close && old.color_code);
         assert!(old.dock_icon && old.animation == Animation::Fade);
         assert_eq!(old.durations[2], Settings::default().durations[2]);
         prefs.removePersistentDomainForName(&suite);

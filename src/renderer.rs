@@ -20,6 +20,7 @@ use objc2_foundation::{NSString, ns_string};
 use objc2_metal::*;
 
 use crate::font::FontSet;
+use crate::syntax::Page;
 use crate::theme::{Rgb, Theme};
 
 pub type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -52,6 +53,8 @@ pub struct Look<'a> {
     pub padding: (f32, f32),
     /// First and last cell of the link under the pointer.
     pub link: Option<(Point, Point)>,
+    /// Whether code in nano gets colors.
+    pub color_code: bool,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -295,6 +298,7 @@ impl Renderer {
         let offset = content.display_offset as i32;
         let cursor = content.cursor;
         let cursor_row = cursor.point.line.0 + offset;
+        let code = look.color_code.then(|| Page::new(term)).flatten();
 
         for item in content.display_iter {
             let cell: &Cell = item.cell;
@@ -311,6 +315,13 @@ impl Renderer {
             let y = py + (item.point.line.0 + offset) as f32 * ch;
 
             let mut fg = resolve(cell.fg, content.colors, theme);
+            if let Some(code) = &code
+                && cell.fg == Color::Named(NamedColor::Foreground)
+                && !flags.contains(Flags::INVERSE)
+                && let Some(kind) = code.kind(item.point.line.0 as usize, item.point.column.0)
+            {
+                fg = kind.color(theme);
+            }
             let mut bg = (cell.bg != Color::Named(NamedColor::Background))
                 .then(|| resolve(cell.bg, content.colors, theme));
             if flags.contains(Flags::DIM) {

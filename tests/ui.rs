@@ -16,6 +16,7 @@ use alacritty_terminal::term::TermMode;
 use crust::app::{app, try_app};
 use crust::config::Animation;
 use crust::hotkey::Hotkey;
+use crust::syntax::Kind;
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
@@ -244,20 +245,29 @@ fn catch_opening() {
     }
 }
 
-/// Clicks on a text on screen while holding Command.
 fn command_click(text: &str) {
+    click_with(text, 1.5, NSEventModifierFlags::Command);
+}
+
+/// Clicks on the first letter of a text on screen.
+fn click_text(text: &str) {
+    click_with(text, 0.5, NSEventModifierFlags::empty());
+}
+
+/// Clicks some letters behind the start of a text on screen.
+fn click_with(text: &str, letters: f64, flags: NSEventModifierFlags) {
     let screen = screen();
     let row = screen.lines().position(|l| l.contains(text)).unwrap();
     let line = screen.lines().nth(row).unwrap();
     let column = line[..line.find(text).unwrap()].chars().count();
     let (window, view) = (main_window(), part("CrustTerminalView"));
     let (grid, scale) = (app().view().grid_size(), window.backingScaleFactor());
-    let x = 6.0 + (column as f64 + 1.5) * grid.cell_width as f64 / scale;
+    let x = 6.0 + (column as f64 + letters) * grid.cell_width as f64 / scale;
     let y = 4.0 + (row as f64 + 0.5) * grid.cell_height as f64 / scale;
     let at = view.convertPoint_toView(NSPoint::new(x, y), None);
     let event = |kind| {
         NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-            kind, at, NSEventModifierFlags::Command, 0.0, window.windowNumber(), None, 0, 1, 1.0,
+            kind, at, flags, 0.0, window.windowNumber(), None, 0, 1, 1.0,
         ).unwrap()
     };
     unsafe {
@@ -454,6 +464,34 @@ fn script(folder: &std::path::Path) {
         shown("/System/Library/Sounds") && shown("/Library/Application Support")
     });
 
+    println!("code in color");
+    run_line(
+        r##"cd $ZDOTDIR; clear; printf 'import os\n\n# Greets.\ndef hello(name):\n    return "Hello " + name * 42\n' > hello.py; nano hello.py"##,
+    );
+    wait("nano shows code in color", || {
+        let session = app().active().unwrap();
+        let term = session.term.lock();
+        crust::syntax::Page::new(&term).is_some_and(|p| p.kind(2, 0) == Some(Kind::Keyword))
+    });
+    pause(200);
+    main_do(|| save(&part("CrustTerminalView"), folder, "nano"));
+    main_do(|| click_text("name * 42"));
+    wait("a click moves its cursor", || {
+        let cursor = app().active().unwrap().term.lock().grid().cursor.point;
+        (cursor.line.0, cursor.column.0) == (6, 22)
+    });
+    main_do(|| key(7, "\u{18}", NSEventModifierFlags::Control));
+    wait("nano is closed", || !screen().contains("UW PICO"));
+    run_line("vi hello.py");
+    wait("vi is open", || {
+        screen().contains("hello.py\" 5L") && screen().contains("# Greets.")
+    });
+    pause(300);
+    main_do(|| save(&part("CrustTerminalView"), folder, "vi"));
+    run_line(":q");
+    wait("vi is closed", || !screen().contains("# Greets."));
+    run_line("rm hello.py");
+
     println!("git");
     run_line("cd $ZDOTDIR && git init -qb feature/branch . && touch a b && git add a; clear");
     pause(3500);
@@ -510,6 +548,20 @@ fn script(folder: &std::path::Path) {
     wait("Command-W closes it", || tabs().1 == 2);
     run_line("exit");
     wait("exit closes the tab as well", || tabs().1 == 1);
+
+    main_do(|| app().change(|s| s.confirm_close = false));
+    main_do(|| command(T, "t"));
+    wait("another tab", || tabs().1 == 2);
+    run_line("sleep 30");
+    wait("a program is running in it", || {
+        app().active().unwrap().running().as_deref() == Some("sleep")
+    });
+    main_do(|| command(W, "w"));
+    wait(
+        "it closes without a question if the user wants that",
+        || tabs().1 == 1,
+    );
+    main_do(|| app().change(|s| s.confirm_close = true));
 
     println!("clipboard and selection");
     main_do(|| crust::view::set_pasteboard("echo eins\necho zwei"));
@@ -847,6 +899,24 @@ fn script(folder: &std::path::Path) {
         NSApplication::sharedApplication(mtm()).isHidden() && !main_window().isVisible()
     });
     pause(500);
+    let about = || {
+        let windows = NSApplication::sharedApplication(mtm()).windows();
+        let is_panel = |w: &NSWindow| w.isKindOfClass(NSPanel::class()) && w.title().is_empty();
+        windows.iter().find(|w| w.isVisible() && is_panel(w))
+    };
+    for _ in 0..2 {
+        main_do(|| choose_from_menu_icon("About Crust"));
+        wait("the icon shows the About window alone", || {
+            about().is_some_and(|w| w.isKeyWindow()) && !main_window().isVisible()
+        });
+        pause(500);
+        assert!(!main_do(|| main_window().isVisible()));
+        main_do(|| about().unwrap().performClose(None));
+        wait("closing it gives the keyboard back", || {
+            NSApplication::sharedApplication(mtm()).isHidden() && !main_window().isVisible()
+        });
+        pause(500);
+    }
     main_do(|| choose_from_menu_icon("Show Crust"));
     wait("the icon brings the terminal back", || {
         main_window().isKeyWindow() && main_window().alphaValue() == 1.0

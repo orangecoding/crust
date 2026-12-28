@@ -59,7 +59,7 @@ How the window comes and goes is up to you. It can do so without any animation, 
 
 Both take 0.9 seconds, which is faster than in these pictures, and a slider in the settings changes that. The picture of the black hole is computed by following light rays around it, so the bent disk, the bright ring and the brighter left side are not painted. The keyboard goes back to the other app right away, not when the show is over. If "Reduce motion" is on in macOS, both become a fade.
 
-If you only ever use the hotkey, you can switch off the Dock icon in the settings. macOS then takes away the menus and the entry in Cmd+Tab too, so Crust puts an icon at the right of the menu bar instead. It brings back the window and leads to the settings. All the keys below still work.
+If you only ever use the hotkey, you can switch off the Dock icon in the settings. macOS then takes away the menus and the entry in Cmd+Tab too, so Crust puts an icon at the right of the menu bar instead. It brings back the window and leads to the settings and to the version number. All the keys below still work.
 
 ## When a tab needs you
 
@@ -145,6 +145,23 @@ Hold Cmd and point at a web address or a file name, and it gets underlined if th
 
 File names count from the folder of the tab or from the top of its git repository, and they may contain spaces. Nothing is ever run by a click. Scripts open as text, and apps, disk images and other binaries are only shown in the Finder.
 
+## Code in color
+
+On a Mac, `vi` and `nano` show code in a single color. In Crust they don't, and you have nothing to set up for it.
+
+- vi can do it by itself, Apple just leaves it switched off. Crust switches it on in new tabs. If you have your own `.vimrc` or use Neovim, it keeps out of the way. It does not reach vi on other machines.
+- nano cannot do it at all (it is really a program called Pico). So Crust looks at the name of the file and colors what is on the screen, with the colors of your theme. This also works over SSH if there is a Mac on the other side.
+
+In nano it is a good guess and no more. Now and then a page that begins in the middle of a long comment comes out wrong, and it only changes what you see, never the file. If the window is too narrow for the name of the file, there are no colors. The nano from Homebrew has its own, which you switch on in `~/.nanorc`.
+
+You can switch all of this off in the settings.
+
+## Clicking to move the cursor
+
+Click on a letter and the cursor goes there: in nano, in vi and on the command line you are just typing. No setup here either. Crust presses the arrow keys for you, quicker than you can watch, so it cannot do more than those keys could. A click on an old command or on some output does nothing, and dragging still selects text.
+
+Programs that use the mouse themselves get the clicks as before. In nano this works over SSH too, in vi only on your own Mac.
+
 ## Dropping files
 
 Drag files or folders from the Finder into the window and their paths appear at the cursor, ready for the shell: spaces, quotes and other special characters are escaped, and several files are separated by spaces. Nothing is run until you press Return.
@@ -176,6 +193,8 @@ Both can be switched off in the settings. If you remove Crust from the login ite
 
 Option types characters like `@` and `[` on a German keyboard. It is not a Meta key.
 
+If a program is still running in a tab, Crust asks before it closes the tab. You can switch the question off in the settings. Quitting and closing the whole window still ask.
+
 ## Good to know
 
 - Blur and the zoom in the fade use private macOS calls, since there are no public ones. Should Apple remove them, the window is just transparent and only fades.
@@ -204,7 +223,7 @@ CRUST_UI_TEST=/tmp/crust-shots cargo test --test ui
 
 ## Releases
 
-Raise the version in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, and push to master. GitHub then runs the tests, builds the app and publishes it with the zip. Pushes without a higher version do nothing.
+Raise the version in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, write down in [CHANGELOG.md](CHANGELOG.md) what is new, and push to master. GitHub then runs the tests, builds the app and publishes it with the zip. Pushes without a higher version do nothing.
 
 Terminal emulation comes from [alacritty_terminal](https://crates.io/crates/alacritty_terminal).
 

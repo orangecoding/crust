@@ -44,6 +44,8 @@ pub struct Controls {
     login: Retained<NSButton>,
     restore_tabs: Retained<NSButton>,
     notify: Retained<NSButton>,
+    confirm_close: Retained<NSButton>,
+    color_code: Retained<NSButton>,
     dock_icon: Retained<NSButton>,
     recorder: Retained<Recorder>,
 }
@@ -63,7 +65,7 @@ define_class!(
         fn window_will_close(&self, _: &NSNotification) {
             // Whoever types a path and closes the window wants to keep it.
             self.controls().window.makeFirstResponder(None);
-            app().settings_closed();
+            app().window_closes();
         }
 
         // Otherwise the field would keep waiting, and the current hotkey would stay switched off.
@@ -175,6 +177,18 @@ define_class!(
             app().set_restore_tabs(sender.state() == NSControlStateValueOn);
         }
 
+        #[unsafe(method(confirmCloseChanged:))]
+        fn confirm_close_changed(&self, sender: &NSButton) {
+            let on = sender.state() == NSControlStateValueOn;
+            app().change(|s| s.confirm_close = on);
+        }
+
+        #[unsafe(method(colorCodeChanged:))]
+        fn color_code_changed(&self, sender: &NSButton) {
+            let on = sender.state() == NSControlStateValueOn;
+            app().change(|s| s.color_code = on);
+        }
+
         #[unsafe(method(dockIconChanged:))]
         fn dock_icon_changed(&self, sender: &NSButton) {
             app().set_dock_icon(sender.state() == NSControlStateValueOn);
@@ -276,6 +290,8 @@ impl SettingsWindow {
             (&c.login, s.start_at_login),
             (&c.restore_tabs, s.restore_tabs),
             (&c.notify, s.notify),
+            (&c.confirm_close, s.confirm_close),
+            (&c.color_code, s.color_code),
             (&c.dock_icon, s.dock_icon),
         ] {
             checkbox.setState(if on {
@@ -356,7 +372,7 @@ impl SettingsWindow {
 
     fn build(&self) -> Controls {
         let mtm = self.mtm();
-        let height = 626.0;
+        let height = 674.0;
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
@@ -437,14 +453,14 @@ impl SettingsWindow {
             b
         };
 
-        label("Hotkey", 576.0);
+        label("Hotkey", 624.0);
         let recorder = Recorder::new(mtm);
-        recorder.setFrame(rect(FIELD, 571.0, 170.0, 28.0));
+        recorder.setFrame(rect(FIELD, 619.0, 170.0, 28.0));
         root.addSubview(&recorder);
-        button("Remove", sel!(clearHotkey:), FIELD + 178.0, 571.0, 90.0);
+        button("Remove", sel!(clearHotkey:), FIELD + 178.0, 619.0, 90.0);
         hint(
             "Shows and hides the terminal from anywhere.\nUse ⌘, ⌃ or ⌥, or just an F key or the key left of 1.",
-            536.0,
+            584.0,
         );
 
         let menu = |action: Sel, y: f64| {
@@ -460,53 +476,54 @@ impl SettingsWindow {
             root.addSubview(&m);
             m
         };
-        label("Animation", 502.0);
-        let animation = menu(sel!(animationChanged:), 497.0);
+        label("Animation", 550.0);
+        let animation = menu(sel!(animationChanged:), 545.0);
         for a in Animation::ALL {
             animation.addItemWithTitle(&NSString::from_str(a.name()));
         }
 
-        label("Duration", 466.0);
-        let duration = slider(&DURATION, sel!(durationChanged:), 464.0);
-        let duration_text = value(FIELD + 240.0, 466.0, 60.0);
+        label("Duration", 514.0);
+        let duration = slider(&DURATION, sel!(durationChanged:), 512.0);
+        let duration_text = value(FIELD + 240.0, 514.0, 60.0);
 
-        label("Opacity", 424.0);
-        let opacity = slider(&OPACITY, sel!(opacityChanged:), 422.0);
-        let opacity_text = value(FIELD + 240.0, 424.0, 60.0);
-        label("Blur", 392.0);
-        let blur = slider(&BLUR, sel!(blurChanged:), 390.0);
-        let blur_text = value(FIELD + 240.0, 392.0, 60.0);
+        label("Opacity", 472.0);
+        let opacity = slider(&OPACITY, sel!(opacityChanged:), 470.0);
+        let opacity_text = value(FIELD + 240.0, 472.0, 60.0);
+        label("Blur", 440.0);
+        let blur = slider(&BLUR, sel!(blurChanged:), 438.0);
+        let blur_text = value(FIELD + 240.0, 440.0, 60.0);
 
-        label("Font", 350.0);
-        let font = menu(sel!(fontChanged:), 345.0);
+        label("Font", 398.0);
+        let font = menu(sel!(fontChanged:), 393.0);
         for name in fixed_width_fonts(mtm) {
             font.addItemWithTitle(&name);
         }
-        let size_text = value(FIELD + 218.0, 350.0, 44.0);
+        let size_text = value(FIELD + 218.0, 398.0, 44.0);
         let size = NSStepper::new(mtm);
         size.setMinValue(*FONT_SIZES.start());
         size.setMaxValue(*FONT_SIZES.end());
         size.setValueWraps(false);
-        size.setFrame(rect(FIELD + 264.0, 345.0, 20.0, 28.0));
+        size.setFrame(rect(FIELD + 264.0, 393.0, 20.0, 28.0));
         unsafe {
             size.setTarget(Some(target));
             size.setAction(Some(sel!(sizeChanged:)));
         }
         root.addSubview(&size);
 
-        label("Colors", 306.0);
-        let theme_text = value(FIELD, 306.0, WIDTH - FIELD - 16.0);
-        button("Import…", sel!(importTheme:), FIELD - 5.0, 272.0, 100.0);
-        button("Use Glas", sel!(resetTheme:), FIELD + 98.0, 272.0, 100.0);
+        label("Colors", 354.0);
+        let theme_text = value(FIELD, 354.0, WIDTH - FIELD - 16.0);
+        button("Import…", sel!(importTheme:), FIELD - 5.0, 320.0, 100.0);
+        button("Use Glas", sel!(resetTheme:), FIELD + 98.0, 320.0, 100.0);
+        let color_code = checkbox("Color code in vi and nano", sel!(colorCodeChanged:), 292.0);
 
-        let status_bar = checkbox("Show status bar", sel!(statusBarChanged:), 230.0);
-        let limits = checkbox("Show Claude Code limits in it", sel!(limitsChanged:), 206.0);
-        let limits_text = hint("", 189.0);
+        let status_bar = checkbox("Show status bar", sel!(statusBarChanged:), 254.0);
+        let limits = checkbox("Show Claude Code limits in it", sel!(limitsChanged:), 230.0);
+        let limits_text = hint("", 213.0);
         limits_text.setFrameSize(NSSize::new(WIDTH - FIELD - 16.0, 15.0));
-        label("Override Claude path", 160.0);
+        label("Override Claude path", 184.0);
         let claude_path = NSTextField::textFieldWithString(ns_string!(""), mtm);
         claude_path.setPlaceholderString(Some(ns_string!("Found automatically")));
-        claude_path.setFrame(rect(FIELD, 158.0, 178.0, 22.0));
+        claude_path.setFrame(rect(FIELD, 182.0, 178.0, 22.0));
         unsafe {
             claude_path.setTarget(Some(target));
             claude_path.setAction(Some(sel!(claudePathChanged:)));
@@ -516,18 +533,23 @@ impl SettingsWindow {
             cell.setScrollable(true);
         }
         root.addSubview(&claude_path);
-        button("Choose…", sel!(chooseClaude:), FIELD + 180.0, 155.0, 88.0);
-        let question = button("", sel!(explainClaudePath:), FIELD + 270.0, 156.0, 26.0);
+        button("Choose…", sel!(chooseClaude:), FIELD + 180.0, 179.0, 88.0);
+        let question = button("", sel!(explainClaudePath:), FIELD + 270.0, 180.0, 26.0);
         question.setBezelStyle(NSBezelStyle::HelpButton);
         let notify = checkbox(
             "Notify me when a tab needs attention",
             sel!(notifyChanged:),
-            126.0,
+            150.0,
         );
-        let login = checkbox("Start at login", sel!(loginChanged:), 102.0);
+        let login = checkbox("Start at login", sel!(loginChanged:), 126.0);
         let restore_tabs = checkbox(
             "Reopen tabs after a restart",
             sel!(restoreTabsChanged:),
+            102.0,
+        );
+        let confirm_close = checkbox(
+            "Ask before closing a busy tab",
+            sel!(confirmCloseChanged:),
             78.0,
         );
         let dock_icon = checkbox("Show icon in the Dock", sel!(dockIconChanged:), 54.0);
@@ -557,6 +579,8 @@ impl SettingsWindow {
             login,
             restore_tabs,
             notify,
+            confirm_close,
+            color_code,
             dock_icon,
             recorder,
         }

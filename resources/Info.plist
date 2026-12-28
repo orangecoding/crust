@@ -33,6 +33,9 @@
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<!-- Below the version in the About window. -->
+	<key>NSHumanReadableCopyright</key>
+	<string>Made with ❤️ by Christian Kellner</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<!-- Starts without a Dock icon. The app adds it itself unless it is switched off in the settings. -->

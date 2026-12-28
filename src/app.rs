@@ -80,7 +80,7 @@ pub struct App {
     /// Icon in the menu bar. Stands in for the menus, which disappear together with the Dock icon.
     menu_icon: RefCell<Option<Retained<NSStatusItem>>>,
     /// The app is about to come to the front for the settings, not for the terminal.
-    only_settings: Cell<bool>,
+    without_terminal: Cell<bool>,
     /// When the Dock icon was last switched on or off, and the window in front at that time.
     dock_switched: Cell<Option<(Instant, isize)>>,
     sampler: RefCell<Sampler>,
@@ -217,7 +217,7 @@ impl App {
             kit: RefCell::default(),
             stages: Cell::default(),
             menu_icon: RefCell::default(),
-            only_settings: Cell::new(false),
+            without_terminal: Cell::new(false),
             dock_switched: Cell::new(None),
             sampler: RefCell::default(),
             timer: RefCell::default(),
@@ -329,22 +329,33 @@ impl App {
             .get_or_init(|| SettingsWindow::new(self.mtm));
         window.refresh(&self.settings.borrow());
         window.explain_limits(self.limits_answer.get());
-        // The icon in the menu bar can be used from any other app.
+        self.show_alone(|_| window.show());
+    }
+
+    /// Shows a window without the terminal, since the icon in the menu bar can be used from any
+    /// other app.
+    fn show_alone(&self, show: impl FnOnce(&NSApplication)) {
         let ns_app = self.ns_app();
         if !ns_app.isActive() {
             self.in_background.set(false);
-            self.only_settings.set(true);
+            self.without_terminal.set(true);
             ns_app.unhideWithoutActivation();
         }
-        window.show();
+        show(&ns_app);
         #[allow(deprecated)] // See `show`.
         ns_app.activateIgnoringOtherApps(true);
     }
 
     /// Without a menu bar there is nothing left to do here once the last window is closed.
-    pub fn settings_closed(&self) {
-        if !self.settings.borrow().dock_icon && !self.is_shown() {
-            self.ns_app().hide(None);
+    pub fn window_closes(&self) {
+        let ns_app = self.ns_app();
+        let open = |w: &Retained<NSWindow>| {
+            w.isVisible() && w.styleMask().contains(NSWindowStyleMask::Closable)
+        };
+        // The one that is about to close still counts.
+        let last = ns_app.windows().iter().filter(open).count() <= 1;
+        if last && !self.settings.borrow().dock_icon && !self.is_shown() {
+            ns_app.hide(None);
         }
     }
 
@@ -713,7 +724,9 @@ impl App {
             News::Terminal(event) => on_main(move |app| app.session_event(id, event)),
             News::Program(signal) => on_main(move |app| app.program_says(id, signal)),
         };
-        match Session::spawn(id, self.view.grid_size(), directory, None, notify) {
+        let color_code = self.settings.borrow().color_code;
+        let size = self.view.grid_size();
+        match Session::spawn(id, size, directory, None, color_code, notify) {
             Ok(session) => {
                 self.tabs.borrow_mut().push(Rc::new(session));
                 self.select_tab(self.tabs.borrow().len() - 1);
@@ -752,12 +765,13 @@ impl App {
         }
     }
 
-    /// Closes a tab, after asking if a program is still running in it.
+    /// Closes a tab, after asking if a program is still running in it and the user wants that.
     pub fn close_tab_at(&self, i: usize) {
         let Some(session) = self.tabs.borrow().get(i).cloned() else {
             return;
         };
-        let busy = session.running();
+        let ask = self.settings.borrow().confirm_close;
+        let busy = session.running().filter(|_| ask);
         if busy.is_none_or(|name| {
             let question = format!("Close the tab with “{name}”?");
             ui::confirm(
@@ -1229,7 +1243,7 @@ define_class!(
         #[unsafe(method(applicationDidBecomeActive:))]
         fn did_become_active(&self, _: &NSNotification) {
             if let Some(app) = try_app()
-                && !app.only_settings.take()
+                && !app.without_terminal.take()
                 && !app.window.isVisible()
                 && app.toggle.get().is_none()
             {
@@ -1334,6 +1348,33 @@ define_class!(
             app().open_settings();
         }
 
+        #[unsafe(method(openAbout:))]
+        fn open_about(&self, _: Option<&AnyObject>) {
+            let ns_app = app().ns_app();
+            let before = ns_app.windows();
+            app().show_alone(|ns_app| ns_app.orderFrontStandardAboutPanel(None));
+            // macOS makes a new panel whenever the last one has been closed.
+            let mut windows = ns_app.windows().into_iter();
+            if let Some(panel) = windows.find(|w| !before.containsObject(w)) {
+                unsafe {
+                    NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                        self,
+                        sel!(aboutCloses:),
+                        Some(NSWindowWillCloseNotification),
+                        Some(&panel),
+                    )
+                };
+            }
+        }
+
+        #[unsafe(method(aboutCloses:))]
+        fn about_closes(&self, note: &NSNotification) {
+            let center = NSNotificationCenter::defaultCenter();
+            let (name, panel) = (note.name(), note.object());
+            unsafe { center.removeObserver_name_object(self, Some(&name), panel.as_deref()) };
+            app().window_closes();
+        }
+
         #[unsafe(method(clearBuffer:))]
         fn clear_buffer(&self, _: Option<&AnyObject>) {
             if let Some(session) = app().active() {
@@ -1411,6 +1452,8 @@ fn menu_icon(mtm: MainThreadMarker) -> Retained<NSStatusItem> {
         menu_item(mtm, "Settings…", sel!(openSettings:), ","),
         NSMenuItem::separatorItem(mtm),
         menu_item(mtm, "Quit Crust", sel!(terminate:), "q"),
+        NSMenuItem::separatorItem(mtm),
+        menu_item(mtm, "About Crust", sel!(openAbout:), ""),
     ] {
         menu.addItem(&item);
     }

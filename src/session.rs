@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io;
 use std::mem;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,10 +25,16 @@ use polling::{PollMode, Poller};
 
 use crate::activity::Activity;
 use crate::archive::{self, Archive};
+use crate::click::Program;
 use crate::signals::{Requests, Scanner, Signal};
+use crate::syntax::nano_title;
 
 /// Lines of scrollback per tab.
 const SCROLLBACK: usize = 10_000;
+
+/// Vim runs this instead of a vimrc. Apple leaves the colors for code off, and this switches them
+/// on, unless the user has a vimrc after all.
+const VIM_COLORS: &str = "let $MYVIMRC=get(filter(map(['~/.vimrc','~/.vim/vimrc','~/.config/vim/vimrc'],'expand(v:val)'),'filereadable(v:val)'),0,'')|if empty($MYVIMRC)|syntax on|else|source $MYVIMRC|endif";
 
 /// Size of the grid, and of a cell in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +123,7 @@ impl Session {
         size: GridSize,
         directory: Option<PathBuf>,
         shell: Option<tty::Shell>,
+        color_code: bool,
         notify: impl Fn(u64, News) + Send + Sync + 'static,
     ) -> io::Result<Session> {
         let shell = shell.unwrap_or_else(|| {
@@ -133,11 +140,16 @@ impl Session {
                 std::env::var("LANG").unwrap_or_else(|_| system_language()),
             ),
         ];
+        let mut env = HashMap::from(env.map(|(k, v)| (k.to_string(), v)));
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if color_code && home.as_deref().is_some_and(|h| !has_vim_setup(h)) {
+            env.insert("VIMINIT".into(), VIM_COLORS.into());
+        }
         let options = tty::Options {
             shell: Some(shell),
-            working_directory: directory.or_else(|| std::env::var_os("HOME").map(PathBuf::from)),
+            working_directory: directory.or(home),
             drain_on_exit: true,
-            env: HashMap::from(env.map(|(k, v)| (k.to_string(), v))),
+            env,
         };
         let pty = tty::new(&options, size.into(), id)?;
         let pty_handle = pty.file().try_clone()?;
@@ -295,6 +307,36 @@ impl Session {
         process_name(self.foreground()?).filter(|n| !is_shell(n))
     }
 
+    /// The program, if a click can move its cursor. Those that ask for the mouse do that themselves.
+    pub fn takes_clicks(&self) -> Option<Program> {
+        let (mode, nano) = {
+            let term = self.term.lock();
+            (*term.mode(), nano_title(&term).is_some())
+        };
+        if mode.intersects(TermMode::MOUSE_MODE) {
+            None
+        } else if nano {
+            Some(Program::Nano)
+        } else if mode.contains(TermMode::ALT_SCREEN) {
+            // Git and others start it as a part of themselves.
+            let vim = |pid| matches!(process_name(pid).as_deref(), Some("vim" | "vi"));
+            let group = self.foreground().map(process_group);
+            group
+                .is_some_and(|g| g.into_iter().any(vim))
+                .then_some(Program::Vim)
+        } else {
+            (self.running().is_none() && self.reads_keys()).then_some(Program::Shell)
+        }
+    }
+
+    /// Whether the program gets every key at once, like a shell at its prompt, and not only whole
+    /// lines.
+    fn reads_keys(&self) -> bool {
+        let mut settings: libc::termios = unsafe { mem::zeroed() };
+        let known = unsafe { libc::tcgetattr(self.pty.as_raw_fd(), &mut settings) } == 0;
+        known && settings.c_lflag & libc::ICANON == 0
+    }
+
     /// Text for the tab: the program's own title, else its name, else the directory.
     pub fn label(&self) -> String {
         if let Some(title) = self
@@ -442,6 +484,26 @@ fn config(kitty_keyboard: bool) -> Config {
     }
 }
 
+/// Whether somebody has set up Vim, or might use Neovim, which would ignore its own configuration
+/// because of `VIM_COLORS`.
+fn has_vim_setup(home: &Path) -> bool {
+    let files = [
+        ".vimrc",
+        ".vim/vimrc",
+        ".config/vim/vimrc",
+        ".exrc",
+        ".config/nvim",
+        ".local/share/nvim",
+        ".local/state/nvim",
+        ".local/bin/nvim",
+        // An absolute path replaces the one it is joined to.
+        "/opt/homebrew/bin/nvim",
+        "/usr/local/bin/nvim",
+    ];
+    let set = |name: &str| std::env::var_os(name).is_some();
+    set("VIMINIT") || set("EXINIT") || files.iter().any(|f| home.join(f).exists())
+}
+
 fn is_shell(name: &str) -> bool {
     matches!(
         name.trim_start_matches('-'),
@@ -463,6 +525,17 @@ pub fn shorten(path: &str, home: &str) -> String {
     } else {
         path
     }
+}
+
+/// All processes that share the terminal with this one.
+fn process_group(leader: i32) -> Vec<i32> {
+    const PROC_PGRP_ONLY: u32 = 2;
+    let mut pids = [0i32; 64];
+    let size = mem::size_of_val(&pids) as i32;
+    let out = pids.as_mut_ptr().cast();
+    let used = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, leader as u32, out, size) };
+    let count = used.max(0) as usize / mem::size_of::<i32>();
+    pids[..count.min(pids.len())].to_vec()
 }
 
 fn process_name(pid: i32) -> Option<String> {
@@ -501,7 +574,9 @@ fn system_language() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::click::{self, Next, Walk};
     use alacritty_terminal::index::Line;
+    use alacritty_terminal::vte::ansi::{Color, NamedColor};
     use std::sync::mpsc::{Receiver, channel};
     use std::time::{Duration, Instant};
 
@@ -521,7 +596,7 @@ mod tests {
             }
         };
         (
-            Session::spawn(1, SIZE, Some("/usr".into()), Some(shell), notify).unwrap(),
+            Session::spawn(1, SIZE, Some("/usr".into()), Some(shell), true, notify).unwrap(),
             rx,
         )
     }
@@ -707,6 +782,160 @@ mod tests {
         assert_eq!(shorten("/Users/xy/dev", "/Users/x"), "/Users/xy/dev");
         assert_eq!(shorten("/Users/x/a/b/c/d", "/Users/x"), "…/b/c/d");
         assert_eq!(shorten("/", "/Users/x"), "/");
+    }
+
+    #[test]
+    fn vi_shows_code_in_color_unless_there_is_a_vimrc() {
+        let home = std::env::temp_dir().join(format!("crust-vi-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("init"), VIM_COLORS).unwrap();
+        std::fs::write(home.join("a.py"), "import os\n").unwrap();
+        let first_color = || {
+            let (s, _rx) = sh(&format!(
+                "export HOME='{}'; cd; VIMINIT=$(cat init) vi a.py",
+                home.display()
+            ));
+            wait("vi", || {
+                screen(&s).contains("import os") && screen(&s).contains("1L")
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            s.term.lock().grid()[Line(0)][Column(0)].fg
+        };
+        let plain = Color::Named(NamedColor::Foreground);
+        assert_ne!(first_color(), plain);
+        std::fs::write(home.join(".vimrc"), "").unwrap();
+        assert_eq!(first_color(), plain);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    const TEXT: &str = "one line\n\tif tab\n        eight spaces\n\nshort\na\tb  c\n日本語x\nend\n";
+
+    /// A program with a text of its own. Goes away together with the folder.
+    fn editor(command: &str, text: &str) -> (Session, PathBuf) {
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let number = COUNT.fetch_add(1, Ordering::Relaxed);
+        let home =
+            std::env::temp_dir().join(format!("crust-click-{}-{number}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("a.txt"), text).unwrap();
+        let (s, _rx) = sh(&format!(
+            "export HOME='{}'; unset VIMINIT; cd; read x; {command}; sleep 5",
+            home.display()
+        ));
+        s.resize(GridSize { rows: 20, ..SIZE });
+        s.write(&b"\r"[..]);
+        wait("the text", || {
+            screen(&s).contains(text.lines().last().unwrap())
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        (s, home)
+    }
+
+    /// Clicks and returns where the cursor ends up.
+    fn click(s: &Session, line: i32, column: usize) -> (i32, usize) {
+        let target = Point::new(Line(line), Column(column));
+        let program = s.takes_clicks().expect("takes clicks");
+        let walk = Walk::new(&s.term.lock(), program, target);
+        if let Some(mut walk) = walk {
+            loop {
+                let next = walk.next(&s.term.lock());
+                match next {
+                    Next::Stop => break,
+                    Next::Press(keys) => s.write(keys),
+                    Next::Wait => (),
+                }
+                std::thread::sleep(Duration::from_millis(click::PAUSE));
+            }
+        }
+        let cursor = s.term.lock().grid().cursor.point;
+        (cursor.line.0, cursor.column.0)
+    }
+
+    #[test]
+    fn a_click_moves_the_cursor_in_nano() {
+        let (s, home) = editor("nano a.txt", TEXT);
+        assert_eq!(s.takes_clicks(), Some(Program::Nano));
+        assert_eq!(click(&s, 3, 10), (3, 10), "behind a tab");
+        assert_eq!(click(&s, 4, 3), (4, 3), "in the middle of spaces");
+        assert_eq!(click(&s, 4, 15), (4, 15));
+        assert_eq!(click(&s, 7, 8), (7, 8), "behind a tab in the line");
+        assert_eq!(click(&s, 6, 30), (6, 5), "the end of a short line");
+        assert_eq!(click(&s, 5, 9), (5, 0), "an empty line");
+        assert_eq!(click(&s, 8, 3), (8, 2), "the second half of a character");
+        assert_eq!(click(&s, 2, 0), (2, 0));
+        assert!([0, 8].contains(&click(&s, 3, 4).1), "inside of a tab");
+        assert_eq!(click(&s, 15, 0), (10, 0), "below the text");
+        assert_eq!(click(&s, 0, 5), (10, 0), "the title");
+        assert_eq!(click(&s, 18, 5), (10, 0), "the keys");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_click_moves_the_cursor_in_vi() {
+        let long = "x".repeat(90);
+        let (s, home) = editor("vi a.txt", &format!("{long}\n{TEXT}"));
+        assert_eq!(s.takes_clicks(), Some(Program::Vim));
+        assert_eq!(click(&s, 1, 20), (1, 20), "a line over several rows");
+        assert_eq!(click(&s, 4, 10), (4, 10));
+        assert_eq!(click(&s, 5, 3), (5, 3));
+        assert_eq!(click(&s, 7, 30), (7, 4), "on the last letter");
+        assert_eq!(click(&s, 8, 8), (8, 8));
+        assert_eq!(click(&s, 2, 5), (2, 5));
+        assert_eq!(click(&s, 0, 0), (0, 0));
+        s.write(&b"i"[..]);
+        wait("inserting", || screen(&s).contains("INSERT"));
+        assert_eq!(click(&s, 7, 30), (7, 5), "behind it while inserting");
+        assert_eq!(click(&s, 4, 9), (4, 9));
+        assert_eq!(click(&s, 19, 3), (4, 9), "the line for commands");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_click_moves_the_cursor_at_the_prompt() {
+        let (s, _rx) = sh("PS1='> ' exec zsh -f");
+        wait("prompt", || {
+            screen(&s).contains('>') && s.takes_clicks() == Some(Program::Shell)
+        });
+        s.type_bytes("echo hello wrld".into());
+        wait("text", || screen(&s).contains("wrld"));
+        assert_eq!(click(&s, 0, 14), (0, 14));
+        s.type_bytes("o\r".into());
+        wait("corrected", || {
+            screen(&s).lines().any(|l| l == "hello world")
+        });
+        s.type_bytes(format!("echo {}", "y".repeat(50)).into());
+        wait("two rows", || screen(&s).contains(&"y".repeat(50)));
+        std::thread::sleep(Duration::from_millis(100));
+        let end = s.term.lock().grid().cursor.point;
+        assert_eq!(click(&s, end.line.0 - 1, 9), (end.line.0 - 1, 9));
+        assert_eq!(click(&s, end.line.0, 35), (end.line.0, end.column.0));
+        let cursor = (end.line.0, end.column.0);
+        assert_eq!(click(&s, 0, 3), cursor, "never up to earlier commands");
+        s.type_bytes("\rsleep 5\r".into());
+        wait("a program", || s.running().is_some());
+        assert_eq!(s.takes_clicks(), None);
+    }
+
+    #[test]
+    fn other_programs_get_no_keys_from_a_click() {
+        let (s, _rx) = sh("echo ready; read x; sleep 5");
+        wait("ready", || screen(&s).contains("ready"));
+        assert_eq!(s.takes_clicks(), None, "reads whole lines");
+        let (s, _rx) = sh("printf '\\033[?1000hready'; stty raw; sleep 5");
+        wait("ready", || screen(&s).contains("ready"));
+        assert_eq!(s.takes_clicks(), None, "asks for the mouse itself");
+    }
+
+    #[test]
+    fn vim_and_neovim_keep_their_own_setup() {
+        let home = std::env::temp_dir().join(format!("crust-vim-setup-{}", std::process::id()));
+        for name in [".vimrc", ".vim/vimrc", ".config/nvim/init.lua"] {
+            let file = home.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+            assert!(has_vim_setup(&home), "{name}");
+            std::fs::remove_dir_all(&home).unwrap();
+        }
     }
 
     #[test]

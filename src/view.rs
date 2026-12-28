@@ -21,9 +21,10 @@ use objc2_quartz_core::{CADisplayLink, CALayer};
 
 use crate::app::{app, try_app};
 use crate::buffers::{Buffer, Buffers};
+use crate::click::{self, Next, Walk};
 use crate::font::FontSet;
 use crate::git;
-use crate::input::{self, Action, Key, MouseKind, Protocol};
+use crate::input::{self, Action, Key, Mods, MouseKind, Protocol};
 use crate::links::{self, Excerpt, Link};
 use crate::renderer::{Look, Renderer};
 use crate::session::{GridSize, Session};
@@ -63,6 +64,8 @@ pub struct Ivars {
     searched: Cell<Option<(usize, usize)>>,
     /// The link the mouse button went down on.
     pressed: RefCell<Option<Link>>,
+    /// Counts what makes a cursor stop that is on its way to a click: keys and other clicks.
+    walks: Cell<u64>,
     font: RefCell<(String, f64)>,
 }
 
@@ -278,11 +281,19 @@ define_class!(
             }
             let Some(session) = app().active() else { return };
             let mut term = session.term.lock();
+            let mut target = None;
             if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
                 term.selection = None;
+                target = Some(to_grid(&self.hit(event), term.grid().display_offset()));
             }
             drop(term);
             self.request_frame();
+            if let Some(target) = target
+                && event.clickCount() == 1
+                && mods(event) == Mods::default()
+            {
+                self.walk_to(&session, target);
+            }
         }
 
         #[unsafe(method(rightMouseDown:))]
@@ -487,6 +498,7 @@ impl TerminalView {
             hover: RefCell::default(),
             searched: Cell::new(None),
             pressed: RefCell::default(),
+            walks: Cell::new(0),
             font: RefCell::new(font),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -498,8 +510,48 @@ impl TerminalView {
         Ok(this)
     }
 
+    /// Moves the cursor of the program to a cell, if it has one that can be moved.
+    fn walk_to(&self, session: &Session, target: Point) {
+        let Some(program) = session.takes_clicks() else {
+            return;
+        };
+        let walk = Walk::new(&session.term.lock(), program, target);
+        if let Some(walk) = walk {
+            self.walk_on(walk, session.id, self.stop_walk());
+        }
+    }
+
+    /// Returns the number of the next walk.
+    fn stop_walk(&self) -> u64 {
+        let walks = &self.ivars().walks;
+        walks.set(walks.get() + 1);
+        walks.get()
+    }
+
+    fn walk_on(&self, mut walk: Walk, id: u64, number: u64) {
+        let Some(session) = app().active().filter(|s| s.id == id) else {
+            return;
+        };
+        if self.ivars().walks.get() != number {
+            return;
+        }
+        let next = walk.next(&session.term.lock());
+        match next {
+            Next::Stop => return,
+            Next::Press(keys) => session.write(keys),
+            Next::Wait => (),
+        }
+        let soon = DispatchTime::NOW.time(click::PAUSE as i64 * 1_000_000);
+        let _ = DispatchQueue::main().after(soon, move || {
+            if let Some(app) = try_app() {
+                app.view().walk_on(walk, id, number);
+            }
+        });
+    }
+
     /// Hands text to the program in one piece, so that it can tell it from typing.
     fn insert(&self, text: &str) {
+        self.stop_walk();
         let Some(session) = app().active() else {
             return;
         };
@@ -623,6 +675,7 @@ impl TerminalView {
             marked: &marked,
             padding: ((PADDING.0 * scale) as f32, (PADDING.1 * scale) as f32),
             link: None,
+            color_code: settings.color_code,
         };
         let mut renderer = iv.renderer.borrow_mut();
         let size = (pixels(size.width), pixels(size.height));
@@ -714,6 +767,7 @@ impl TerminalView {
     }
 
     fn handle_key(&self, event: &NSEvent) {
+        self.stop_walk();
         let (code, m) = (event.keyCode(), mods(event));
         if code == input::key::TAB && m.ctrl {
             return app().cycle_tab(if m.shift { -1 } else { 1 });

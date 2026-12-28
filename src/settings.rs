@@ -1,29 +1,85 @@
 //! The settings window. Every change takes effect immediately.
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::*;
 use objc2_foundation::*;
 
 use crate::app::app;
-use crate::config::{Animation, BLUR, DURATION, FONT_SIZES, OPACITY, Settings};
+use crate::config::{Animation, BLUR, DURATION, FONT_SIZES, NOBODY, OPACITY, Settings};
 use crate::hotkey::{self, Hotkey};
 use crate::input::Mods;
-use crate::limits::{self, Answer};
+use crate::limits::{self, Answer, Assistant, Light};
 use crate::profile;
+use crate::session;
 use crate::theme::Theme;
 use crate::ui::{self, mods, rect};
 use crate::view::set_pasteboard;
 
-const WIDTH: f64 = 470.0;
+/// Every tab has the same size, so that nothing jumps.
+const SIZE: NSSize = NSSize::new(520.0, 250.0);
+/// Right edge of the labels, and left edge of what they are for.
 const LABEL: f64 = 140.0;
-const FIELD: f64 = LABEL + 12.0;
+const FIELD: f64 = 152.0;
+
+/// The tabs of the window, in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    General,
+    Window,
+    Appearance,
+    Ai,
+}
+
+impl Page {
+    const ALL: [Page; 4] = [Page::General, Page::Window, Page::Appearance, Page::Ai];
+
+    fn name(self) -> &'static str {
+        match self {
+            Page::General => "General",
+            Page::Window => "Window",
+            Page::Appearance => "Appearance",
+            Page::Ai => "AI",
+        }
+    }
+
+    fn names() -> Retained<NSArray<NSString>> {
+        NSArray::from_retained_slice(&Page::ALL.map(|p| NSString::from_str(p.name())))
+    }
+
+    fn icon(self) -> Option<Retained<NSImage>> {
+        let symbol = match self {
+            Page::General => ns_string!("gearshape"),
+            Page::Window => ns_string!("macwindow"),
+            Page::Appearance => ns_string!("textformat"),
+            Page::Ai => return Some(chevrons()),
+        };
+        NSImage::imageWithSystemSymbolName_accessibilityDescription(symbol, None)
+    }
+}
+
+/// The sign of the line that asks. The colors of the system can be seen on any background.
+fn chevrons() -> Retained<NSImage> {
+    let draw = RcBlock::new(|area: NSRect| -> Bool {
+        let colors = [
+            NSColor::systemRedColor(),
+            NSColor::systemYellowColor(),
+            NSColor::systemGreenColor(),
+        ];
+        ui::draw_chevrons(area, colors.each_ref().map(|c| &**c));
+        Bool::YES
+    });
+    NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(24.0, 18.0), false, &draw)
+}
 
 pub struct Controls {
     window: Retained<NSWindow>,
+    pages: [Retained<NSView>; Page::ALL.len()],
     opacity: Retained<NSSlider>,
     opacity_text: Retained<NSTextField>,
     blur: Retained<NSSlider>,
@@ -32,20 +88,29 @@ pub struct Controls {
     duration: Retained<NSSlider>,
     duration_text: Retained<NSTextField>,
     font: Retained<NSPopUpButton>,
-    size: Retained<NSStepper>,
-    size_text: Retained<NSTextField>,
+    size: Retained<NSPopUpButton>,
     theme_text: Retained<NSTextField>,
     status_bar: Retained<NSButton>,
-    limits: Retained<NSButton>,
-    limits_text: Retained<NSTextField>,
-    claude_path: Retained<NSTextField>,
+    kube: Retained<NSButton>,
+    assistant: Retained<NSPopUpButton>,
+    sign_in: Retained<NSButton>,
+    /// How the connection to the assistant is.
+    state: Retained<NSTextField>,
+    /// The place of the program. There is none without an assistant.
+    program: [Retained<NSView>; 4],
+    assistant_path: Retained<NSTextField>,
     /// Explains the path. Kept because nobody else does while it is open.
     help: RefCell<Option<Retained<NSPopover>>>,
+    ask: Retained<NSButton>,
+    limits: Retained<NSButton>,
+    black_out: Retained<NSButton>,
+    preview: Retained<NSButton>,
     login: Retained<NSButton>,
     restore_tabs: Retained<NSButton>,
     notify: Retained<NSButton>,
     confirm_close: Retained<NSButton>,
     color_code: Retained<NSButton>,
+    check_updates: Retained<NSButton>,
     dock_icon: Retained<NSButton>,
     recorder: Retained<Recorder>,
 }
@@ -68,15 +133,55 @@ define_class!(
             app().window_closes();
         }
 
+        /// Whoever has just signed in or installed something wants to see that here.
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _: &NSNotification) {
+            app().check_assistant();
+        }
+
         // Otherwise the field would keep waiting, and the current hotkey would stay switched off.
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _: &NSNotification) {
             self.controls().recorder.set_recording(false);
-            self.keep_claude_path();
+            self.keep_assistant_path();
+        }
+    }
+
+    unsafe impl NSToolbarDelegate for SettingsWindow {
+        #[unsafe(method_id(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:))]
+        fn toolbar_item(
+            &self,
+            _: &NSToolbar,
+            name: &NSToolbarItemIdentifier,
+            _: bool,
+        ) -> Option<Retained<NSToolbarItem>> {
+            self.item(name)
+        }
+
+        #[unsafe(method_id(toolbarDefaultItemIdentifiers:))]
+        fn default_items(&self, _: &NSToolbar) -> Retained<NSArray<NSToolbarItemIdentifier>> {
+            Page::names()
+        }
+
+        #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
+        fn allowed_items(&self, _: &NSToolbar) -> Retained<NSArray<NSToolbarItemIdentifier>> {
+            Page::names()
+        }
+
+        #[unsafe(method_id(toolbarSelectableItemIdentifiers:))]
+        fn selectable_items(&self, _: &NSToolbar) -> Retained<NSArray<NSToolbarItemIdentifier>> {
+            Page::names()
         }
     }
 
     impl SettingsWindow {
+        #[unsafe(method(showPage:))]
+        fn show_page(&self, sender: &NSToolbarItem) {
+            if let Some(page) = Page::ALL.get(sender.tag() as usize) {
+                self.select(*page);
+            }
+        }
+
         #[unsafe(method(opacityChanged:))]
         fn opacity_changed(&self, sender: &NSSlider) {
             app().change(|s| s.opacity = sender.doubleValue());
@@ -110,8 +215,9 @@ define_class!(
         }
 
         #[unsafe(method(sizeChanged:))]
-        fn size_changed(&self, sender: &NSStepper) {
-            app().change(|s| s.font_size = sender.doubleValue());
+        fn size_changed(&self, sender: &NSPopUpButton) {
+            let size = sender.selectedTag() as f64;
+            app().change(|s| s.font_size = size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end()));
         }
 
         #[unsafe(method(statusBarChanged:))]
@@ -124,21 +230,61 @@ define_class!(
             app().set_start_at_login(sender.state() == NSControlStateValueOn);
         }
 
+        #[unsafe(method(kubeChanged:))]
+        fn kube_changed(&self, sender: &NSButton) {
+            app().change(|s| s.kube = sender.state() == NSControlStateValueOn);
+        }
+
         #[unsafe(method(limitsChanged:))]
         fn limits_changed(&self, sender: &NSButton) {
             app().change(|s| s.limits = sender.state() == NSControlStateValueOn);
         }
 
-        #[unsafe(method(claudePathChanged:))]
-        fn claude_path_changed(&self, _sender: &NSTextField) {
-            self.keep_claude_path();
+        #[unsafe(method(askChanged:))]
+        fn ask_changed(&self, sender: &NSButton) {
+            app().change(|s| s.ask = sender.state() == NSControlStateValueOn);
         }
 
-        #[unsafe(method(chooseClaude:))]
-        fn choose_claude(&self, _sender: Option<&AnyObject>) {
+        #[unsafe(method(blackOutChanged:))]
+        fn black_out_changed(&self, sender: &NSButton) {
+            app().change(|s| s.black_out = sender.state() == NSControlStateValueOn);
+        }
+
+        #[unsafe(method(previewChanged:))]
+        fn preview_changed(&self, sender: &NSButton) {
+            app().change(|s| s.preview = sender.state() == NSControlStateValueOn);
+        }
+
+        #[unsafe(method(signIn:))]
+        fn sign_in(&self, _sender: Option<&AnyObject>) {
+            app().sign_in();
+        }
+
+        #[unsafe(method(assistantChanged:))]
+        fn assistant_changed(&self, sender: &NSPopUpButton) {
+            // A path that is still being typed belongs to the one before.
+            self.controls().window.makeFirstResponder(None);
+            let name = sender.titleOfSelectedItem().unwrap_or_default();
+            app().set_assistant(Assistant::from_name(&name.to_string()));
+        }
+
+        #[unsafe(method(checkUpdatesChanged:))]
+        fn check_updates_changed(&self, sender: &NSButton) {
+            app().set_check_updates(sender.state() == NSControlStateValueOn);
+        }
+
+        #[unsafe(method(assistantPathChanged:))]
+        fn assistant_path_changed(&self, _sender: &NSTextField) {
+            self.keep_assistant_path();
+        }
+
+        #[unsafe(method(chooseAssistant:))]
+        fn choose_assistant(&self, _sender: Option<&AnyObject>) {
             self.controls().window.makeFirstResponder(None);
             let panel = NSOpenPanel::openPanel(self.mtm());
-            panel.setMessage(Some(ns_string!("Choose Claude Code or a script that calls it")));
+            let name = app().settings().assistant.unwrap_or_default().name();
+            let message = format!("Choose {name} or a script that calls it");
+            panel.setMessage(Some(&NSString::from_str(&message)));
             // It usually is a link in a hidden folder, and leads somewhere else after an update.
             panel.setShowsHiddenFiles(true);
             panel.setResolvesAliases(false);
@@ -146,12 +292,12 @@ define_class!(
                 return;
             }
             if let Some(path) = panel.URLs().firstObject().and_then(|u| u.path()) {
-                app().set_claude_path(&path.stringByAbbreviatingWithTildeInPath().to_string());
+                app().set_assistant_path(&path.stringByAbbreviatingWithTildeInPath().to_string());
             }
         }
 
-        #[unsafe(method(explainClaudePath:))]
-        fn explain_claude_path(&self, sender: &NSButton) {
+        #[unsafe(method(explainAssistantPath:))]
+        fn explain_assistant_path(&self, sender: &NSButton) {
             let help = self.build_help();
             help.showRelativeToRect_ofView_preferredEdge(
                 sender.bounds(),
@@ -163,7 +309,9 @@ define_class!(
 
         #[unsafe(method(copyScript:))]
         fn copy_script(&self, sender: &NSButton) {
-            set_pasteboard(limits::SSH_SCRIPT);
+            set_pasteboard(&limits::ssh_script(
+                app().settings().assistant.unwrap_or_default(),
+            ));
             sender.setTitle(ns_string!("Copied"));
         }
 
@@ -236,7 +384,40 @@ impl SettingsWindow {
             .window
             .setDelegate(Some(ProtocolObject::from_ref(&*this)));
         let _ = this.ivars().set(controls);
+        this.select(Page::General);
         this
+    }
+
+    /// For the row of tabs.
+    fn item(&self, name: &NSString) -> Option<Retained<NSToolbarItem>> {
+        let page = Page::ALL
+            .into_iter()
+            .find(|p| p.name() == name.to_string())?;
+        let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(self.mtm()), name);
+        item.setLabel(name);
+        item.setImage(page.icon().as_deref());
+        item.setTag(page as isize);
+        let target: &AnyObject = self;
+        unsafe {
+            item.setTarget(Some(target));
+            item.setAction(Some(sel!(showPage:)));
+        }
+        Some(item)
+    }
+
+    /// Brings a tab to the front.
+    pub fn select(&self, page: Page) {
+        let c = self.controls();
+        // Whoever types a path and goes on wants to keep it.
+        c.window.makeFirstResponder(None);
+        for (i, view) in c.pages.iter().enumerate() {
+            view.setHidden(i != page as usize);
+        }
+        let name = NSString::from_str(page.name());
+        c.window.setTitle(&name);
+        if let Some(bar) = c.window.toolbar() {
+            bar.setSelectedItemIdentifier(Some(&name));
+        }
     }
 
     pub fn show(&self) {
@@ -253,13 +434,13 @@ impl SettingsWindow {
         self.ivars().get().expect("set in new")
     }
 
-    fn keep_claude_path(&self) {
-        let path = self.controls().claude_path.stringValue().to_string();
-        app().set_claude_path(path.trim());
+    fn keep_assistant_path(&self) {
+        let path = self.controls().assistant_path.stringValue().to_string();
+        app().set_assistant_path(path.trim());
     }
 
-    /// Brings all controls in line with the settings.
-    pub fn refresh(&self, s: &Settings) {
+    /// Brings all controls in line with the settings. `answer` is what the assistant said last.
+    pub fn refresh(&self, s: &Settings, answer: Answer) {
         let c = self.controls();
         let set =
             |field: &NSTextField, text: String| field.setStringValue(&NSString::from_str(&text));
@@ -281,17 +462,32 @@ impl SettingsWindow {
             String::new()
         };
         set(&c.duration_text, text);
-        c.size.setDoubleValue(s.font_size);
-        set(&c.size_text, format!("{} pt", s.font_size));
+        let points = s.font_size.round() as isize;
+        if !c.size.selectItemWithTag(points) {
+            // From another terminal, or with Command-Plus.
+            let above = |i: &isize| {
+                c.size
+                    .itemAtIndex(*i)
+                    .is_some_and(|item| item.tag() > points)
+            };
+            let place = (0..c.size.numberOfItems()).find(above);
+            add_size(&c.size, points, place.unwrap_or(c.size.numberOfItems()));
+            c.size.selectItemWithTag(points);
+        }
         set(&c.theme_text, s.theme_name.clone());
         for (checkbox, on) in [
             (&c.status_bar, s.status_bar),
+            (&c.kube, s.kube),
             (&c.limits, s.limits),
+            (&c.ask, s.ask),
+            (&c.black_out, s.black_out),
+            (&c.preview, s.preview),
             (&c.login, s.start_at_login),
             (&c.restore_tabs, s.restore_tabs),
             (&c.notify, s.notify),
             (&c.confirm_close, s.confirm_close),
             (&c.color_code, s.color_code),
+            (&c.check_updates, s.check_updates),
             (&c.dock_icon, s.dock_icon),
         ] {
             checkbox.setState(if on {
@@ -300,12 +496,8 @@ impl SettingsWindow {
                 NSControlStateValueOff
             });
         }
-        c.limits.setEnabled(s.status_bar);
-        c.claude_path.setEnabled(s.status_bar && s.limits);
-        // Not while somebody is typing there.
-        if c.claude_path.currentEditor().is_none() {
-            set(&c.claude_path, s.claude_path.clone());
-        }
+        c.kube.setEnabled(s.status_bar);
+        self.show_assistant(s, answer);
         c.recorder
             .show_key(s.hotkey.as_ref().map(|k| k.label.clone()));
 
@@ -315,9 +507,52 @@ impl SettingsWindow {
         c.font.selectItemWithTitle(&family.unwrap_or(name));
     }
 
-    pub fn explain_limits(&self, answer: Answer) {
-        let text = NSString::from_str(answer.explain());
-        self.controls().limits_text.setStringValue(&text);
+    /// The tab with the one assistant everything goes to.
+    fn show_assistant(&self, s: &Settings, answer: Answer) {
+        let c = self.controls();
+        let name = s.assistant.map_or(NOBODY, Assistant::name);
+        c.assistant.selectItemWithTitle(&NSString::from_str(name));
+        let (light, text) = match s.assistant {
+            Some(assistant) => answer.explain(assistant),
+            None => (
+                Light::Off,
+                "No AI. ⌘K clears the buffer, as it always did.".into(),
+            ),
+        };
+        let (mark, tint) = match light {
+            Light::Off => ("○", NSColor::secondaryLabelColor()),
+            Light::Good => ("●", NSColor::systemGreenColor()),
+            Light::Almost => ("●", NSColor::systemOrangeColor()),
+            Light::Bad => ("✕", NSColor::systemRedColor()),
+        };
+        let font = ui::font(12.0, unsafe { NSFontWeightRegular });
+        let state = NSMutableAttributedString::new();
+        for (part, color) in [(mark, tint), (&format!("  {text}"), NSColor::labelColor())] {
+            state.appendAttributedString(&ui::text(part, &font, &color, NSTextAlignment::Left));
+        }
+        c.state.setAttributedStringValue(&state);
+        c.sign_in.setHidden(answer != Answer::NoPlan);
+        for view in &c.program {
+            view.setHidden(s.assistant.is_none());
+        }
+        let usable = s.assistant.is_some() && light != Light::Bad;
+        for checkbox in [&c.ask, &c.black_out, &c.preview] {
+            checkbox.setEnabled(usable);
+        }
+        c.limits.setEnabled(usable && s.status_bar);
+        c.black_out.setEnabled(usable && s.ask);
+        c.preview.setEnabled(usable && s.ask);
+        let Some(assistant) = s.assistant else { return };
+        let home = std::env::var("HOME").unwrap_or_default();
+        let found = limits::find(assistant, "", &PathBuf::from(&home));
+        let found = found.map(|p| session::shorten(&p.to_string_lossy(), &home));
+        let found = NSString::from_str(found.as_deref().unwrap_or("Not found"));
+        c.assistant_path.setPlaceholderString(Some(&found));
+        // Not while somebody is typing there.
+        if c.assistant_path.currentEditor().is_none() {
+            let path = NSString::from_str(s.assistant_path());
+            c.assistant_path.setStringValue(&path);
+        }
     }
 
     fn build_help(&self) -> Retained<NSPopover> {
@@ -352,12 +587,24 @@ impl SettingsWindow {
         };
         let small = NSFont::systemFontOfSize(12.0);
         let fixed = NSFont::monospacedSystemFontOfSize_weight(11.0, unsafe { NSFontWeightRegular });
-        text(limits::SSH_LOGIN, &fixed, &mut y);
-        text(HELP_BELOW, &small, &mut y);
+        let assistant = app().settings().assistant.unwrap_or_default();
+        let program = assistant.program();
+        let named = |text: &str| {
+            text.replace("NAME", assistant.name())
+                .replace("PROGRAM", program)
+        };
+        text(limits::ssh_login(assistant), &fixed, &mut y);
+        let keychain = match assistant {
+            Assistant::Claude => HELP_KEYCHAIN,
+            Assistant::Codex => HELP_LOGIN,
+        };
+        text(keychain, &small, &mut y);
+        text(&named(HELP_BELOW), &small, &mut y);
         add(&copy, 28.0, &mut y);
         copy.setFrameSize(NSSize::new(110.0, 28.0));
-        text(limits::SSH_SCRIPT.trim_end(), &fixed, &mut y);
-        text(HELP, &small, &mut y);
+        let script = limits::ssh_script(assistant);
+        text(script.trim_end(), &fixed, &mut y);
+        text(&named(HELP), &small, &mut y);
 
         let size = NSSize::new(WIDTH, y - 10.0 + MARGIN);
         root.setFrameSize(size);
@@ -372,194 +619,147 @@ impl SettingsWindow {
 
     fn build(&self) -> Controls {
         let mtm = self.mtm();
-        let height = 674.0;
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
-                rect(0.0, 0.0, WIDTH, height),
+                NSRect::new(NSPoint::ZERO, SIZE),
                 NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
                 NSBackingStoreType::Buffered,
                 true,
             )
         };
-        window.setTitle(ns_string!("Settings"));
         unsafe { window.setReleasedWhenClosed(false) };
         window.setCollectionBehavior(NSWindowCollectionBehavior::MoveToActiveSpace);
+        let bar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), ns_string!("settings"));
+        bar.setDelegate(Some(ProtocolObject::from_ref(self)));
+        bar.setDisplayMode(NSToolbarDisplayMode::IconAndLabel);
+        bar.setAllowsUserCustomization(false);
+        window.setToolbarStyle(NSWindowToolbarStyle::Preference);
+        window.setToolbar(Some(&bar));
+        window.setContentSize(SIZE);
         let root = window
             .contentView()
             .expect("new windows have a content view");
-
-        let label = |text: &str, y: f64| {
-            let l = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-            l.setAlignment(NSTextAlignment::Right);
-            l.setFrame(rect(0.0, y, LABEL, 18.0));
-            root.addSubview(&l);
-        };
-        let value = |x: f64, y: f64, w: f64| {
-            let l = NSTextField::labelWithString(ns_string!(""), mtm);
-            l.setFrame(rect(x, y, w, 18.0));
-            root.addSubview(&l);
-            l
-        };
-        let hint = |text: &str, y: f64| {
-            let l = value(FIELD, y, WIDTH - FIELD - 16.0);
-            l.setFrameSize(NSSize::new(WIDTH - FIELD - 16.0, 30.0));
-            l.setStringValue(&NSString::from_str(text));
-            l.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-            l.setTextColor(Some(&NSColor::secondaryLabelColor()));
-            l
-        };
+        let pages = Page::ALL.map(|_| {
+            let page = NSView::new(mtm);
+            page.setFrame(NSRect::new(NSPoint::ZERO, SIZE));
+            root.addSubview(&page);
+            page
+        });
         let target: &AnyObject = self;
-        let slider = |range: &std::ops::RangeInclusive<f64>, action: Sel, y: f64| {
-            let s = unsafe {
-                NSSlider::sliderWithValue_minValue_maxValue_target_action(
-                    *range.start(),
-                    *range.start(),
-                    *range.end(),
-                    Some(target),
-                    Some(action),
-                    mtm,
-                )
-            };
-            s.setFrame(rect(FIELD, y, 230.0, 22.0));
-            root.addSubview(&s);
-            s
-        };
-        let button = |title: &str, action: Sel, x: f64, y: f64, w: f64| {
-            let b = unsafe {
-                NSButton::buttonWithTitle_target_action(
-                    &NSString::from_str(title),
-                    Some(target),
-                    Some(action),
-                    mtm,
-                )
-            };
-            b.setFrame(rect(x, y, w, 28.0));
-            root.addSubview(&b);
-            b
+        let on = |page: Page| Sheet {
+            view: &pages[page as usize],
+            target,
+            mtm,
         };
 
-        let checkbox = |title: &str, action: Sel, y: f64| {
-            let b = unsafe {
-                NSButton::checkboxWithTitle_target_action(
-                    &NSString::from_str(title),
-                    Some(target),
-                    Some(action),
-                    mtm,
-                )
-            };
-            b.setFrame(rect(FIELD, y, WIDTH - FIELD - 16.0, 20.0));
-            root.addSubview(&b);
-            b
-        };
-
-        label("Hotkey", 624.0);
-        let recorder = Recorder::new(mtm);
-        recorder.setFrame(rect(FIELD, 619.0, 170.0, 28.0));
-        root.addSubview(&recorder);
-        button("Remove", sel!(clearHotkey:), FIELD + 178.0, 619.0, 90.0);
-        hint(
-            "Shows and hides the terminal from anywhere.\nUse ⌘, ⌃ or ⌥, or just an F key or the key left of 1.",
-            584.0,
+        let p = on(Page::General);
+        p.label("Crust", 20.0);
+        let login = p.checkbox("Start at login", sel!(loginChanged:), 20.0);
+        let title = "Look for new versions";
+        let check_updates = p.checkbox(title, sel!(checkUpdatesChanged:), 44.0);
+        let dock_icon = p.checkbox("Show icon in the Dock", sel!(dockIconChanged:), 68.0);
+        let hint = p.hint(
+            "Without it, there is an icon in the menu bar instead.",
+            92.0,
         );
+        hint.setFrameOrigin(NSPoint::new(FIELD + 20.0, hint.frame().origin.y));
+        p.label("Tabs", 128.0);
+        let title = "Reopen them after a restart";
+        let restore_tabs = p.checkbox(title, sel!(restoreTabsChanged:), 128.0);
+        let title = "Ask before closing a busy one";
+        let confirm_close = p.checkbox(title, sel!(confirmCloseChanged:), 152.0);
+        let title = "Notify me when one needs attention";
+        let notify = p.checkbox(title, sel!(notifyChanged:), 176.0);
 
-        let menu = |action: Sel, y: f64| {
-            let m = NSPopUpButton::initWithFrame_pullsDown(
-                NSPopUpButton::alloc(mtm),
-                rect(FIELD - 2.0, y, 210.0, 28.0),
-                false,
-            );
-            unsafe {
-                m.setTarget(Some(target));
-                m.setAction(Some(action));
-            }
-            root.addSubview(&m);
-            m
-        };
-        label("Animation", 550.0);
-        let animation = menu(sel!(animationChanged:), 545.0);
+        let p = on(Page::Window);
+        p.label("Hotkey", 22.0);
+        let recorder = Recorder::new(mtm);
+        p.add(&recorder, FIELD, 20.0, 170.0, 28.0);
+        p.button("Remove", sel!(clearHotkey:), FIELD + 176.0, 20.0, 90.0);
+        p.hint("Shows and hides the window from anywhere.", 50.0);
+        p.label("Animation", 84.0);
+        let animation = p.menu(sel!(animationChanged:), FIELD, 82.0, 184.0);
         for a in Animation::ALL {
             animation.addItemWithTitle(&NSString::from_str(a.name()));
         }
+        p.label("Duration", 114.0);
+        let (duration, duration_text) = p.slider(&DURATION, sel!(durationChanged:), 114.0);
+        p.label("Status bar", 158.0);
+        let title = "Show it below the terminal";
+        let status_bar = p.checkbox(title, sel!(statusBarChanged:), 158.0);
+        let title = "With the Kubernetes context and namespace";
+        let kube = p.checkbox(title, sel!(kubeChanged:), 182.0);
 
-        label("Duration", 514.0);
-        let duration = slider(&DURATION, sel!(durationChanged:), 512.0);
-        let duration_text = value(FIELD + 240.0, 514.0, 60.0);
-
-        label("Opacity", 472.0);
-        let opacity = slider(&OPACITY, sel!(opacityChanged:), 470.0);
-        let opacity_text = value(FIELD + 240.0, 472.0, 60.0);
-        label("Blur", 440.0);
-        let blur = slider(&BLUR, sel!(blurChanged:), 438.0);
-        let blur_text = value(FIELD + 240.0, 440.0, 60.0);
-
-        label("Font", 398.0);
-        let font = menu(sel!(fontChanged:), 393.0);
+        let p = on(Page::Appearance);
+        p.label("Font", 22.0);
+        let font = p.menu(sel!(fontChanged:), FIELD, 20.0, 184.0);
         for name in fixed_width_fonts(mtm) {
             font.addItemWithTitle(&name);
         }
-        let size_text = value(FIELD + 218.0, 398.0, 44.0);
-        let size = NSStepper::new(mtm);
-        size.setMinValue(*FONT_SIZES.start());
-        size.setMaxValue(*FONT_SIZES.end());
-        size.setValueWraps(false);
-        size.setFrame(rect(FIELD + 264.0, 393.0, 20.0, 28.0));
-        unsafe {
-            size.setTarget(Some(target));
-            size.setAction(Some(sel!(sizeChanged:)));
+        let size = p.menu(sel!(sizeChanged:), FIELD + 188.0, 20.0, 84.0);
+        for (i, points) in [8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 24, 28, 32, 40, 48]
+            .into_iter()
+            .enumerate()
+        {
+            add_size(&size, points, i as isize);
         }
-        root.addSubview(&size);
+        p.label("Colors", 56.0);
+        let theme_text = p.text(FIELD, 56.0, 120.0);
+        p.button("Import…", sel!(importTheme:), FIELD + 124.0, 54.0, 96.0);
+        p.button("Use Glas", sel!(resetTheme:), FIELD + 222.0, 54.0, 96.0);
+        let title = "Color code in vi and nano";
+        let color_code = p.checkbox(title, sel!(colorCodeChanged:), 86.0);
+        p.label("Opacity", 128.0);
+        let (opacity, opacity_text) = p.slider(&OPACITY, sel!(opacityChanged:), 128.0);
+        p.label("Blur", 156.0);
+        let (blur, blur_text) = p.slider(&BLUR, sel!(blurChanged:), 156.0);
 
-        label("Colors", 354.0);
-        let theme_text = value(FIELD, 354.0, WIDTH - FIELD - 16.0);
-        button("Import…", sel!(importTheme:), FIELD - 5.0, 320.0, 100.0);
-        button("Use Glas", sel!(resetTheme:), FIELD + 98.0, 320.0, 100.0);
-        let color_code = checkbox("Color code in vi and nano", sel!(colorCodeChanged:), 292.0);
-
-        let status_bar = checkbox("Show status bar", sel!(statusBarChanged:), 254.0);
-        let limits = checkbox("Show Claude Code limits in it", sel!(limitsChanged:), 230.0);
-        let limits_text = hint("", 213.0);
-        limits_text.setFrameSize(NSSize::new(WIDTH - FIELD - 16.0, 15.0));
-        label("Override Claude path", 184.0);
-        let claude_path = NSTextField::textFieldWithString(ns_string!(""), mtm);
-        claude_path.setPlaceholderString(Some(ns_string!("Found automatically")));
-        claude_path.setFrame(rect(FIELD, 182.0, 178.0, 22.0));
-        unsafe {
-            claude_path.setTarget(Some(target));
-            claude_path.setAction(Some(sel!(claudePathChanged:)));
+        let p = on(Page::Ai);
+        p.label("Agent", 22.0);
+        let assistant = p.menu(sel!(assistantChanged:), FIELD, 20.0, 184.0);
+        for name in Assistant::ALL
+            .map(Assistant::name)
+            .into_iter()
+            .chain([NOBODY])
+        {
+            assistant.addItemWithTitle(&NSString::from_str(name));
         }
-        if let Some(cell) = claude_path.cell() {
+        let sign_in = p.button("Sign In…", sel!(signIn:), FIELD + 188.0, 20.0, 96.0);
+        let state = p.text(FIELD, 50.0, SIZE.width - FIELD - 12.0);
+        let program = p.label("Program", 78.0);
+        let assistant_path = NSTextField::textFieldWithString(ns_string!(""), mtm);
+        p.add(&assistant_path, FIELD, 77.0, 196.0, 22.0);
+        unsafe {
+            assistant_path.setTarget(Some(target));
+            assistant_path.setAction(Some(sel!(assistantPathChanged:)));
+        }
+        if let Some(cell) = assistant_path.cell() {
             cell.setSendsActionOnEndEditing(true);
             cell.setScrollable(true);
         }
-        root.addSubview(&claude_path);
-        button("Choose…", sel!(chooseClaude:), FIELD + 180.0, 179.0, 88.0);
-        let question = button("", sel!(explainClaudePath:), FIELD + 270.0, 180.0, 26.0);
+        let choose = p.button("Choose…", sel!(chooseAssistant:), FIELD + 200.0, 74.0, 92.0);
+        let question = p.button("", sel!(explainAssistantPath:), FIELD + 294.0, 74.0, 28.0);
         question.setBezelStyle(NSBezelStyle::HelpButton);
-        let notify = checkbox(
-            "Notify me when a tab needs attention",
-            sel!(notifyChanged:),
-            150.0,
-        );
-        let login = checkbox("Start at login", sel!(loginChanged:), 126.0);
-        let restore_tabs = checkbox(
-            "Reopen tabs after a restart",
-            sel!(restoreTabsChanged:),
-            102.0,
-        );
-        let confirm_close = checkbox(
-            "Ask before closing a busy tab",
-            sel!(confirmCloseChanged:),
-            78.0,
-        );
-        let dock_icon = checkbox("Show icon in the Dock", sel!(dockIconChanged:), 54.0);
-        hint(
-            "Without it, there is an icon in the menu bar instead,\nwhich leads back here, and no entry in ⌘Tab.",
-            20.0,
-        );
+        p.label("Use it to", 118.0);
+        let ask = p.checkbox("Answer questions with ⌘K", sel!(askChanged:), 118.0);
+        let title = "Show its limits in the status bar";
+        let limits = p.checkbox(title, sel!(limitsChanged:), 142.0);
+        p.label("Before sending", 180.0);
+        let title = "Black out passwords and keys";
+        let black_out = p.checkbox(title, sel!(blackOutChanged:), 180.0);
+        let title = "Always show me the text first";
+        let preview = p.checkbox(title, sel!(previewChanged:), 204.0);
+        let program: [Retained<NSView>; 4] = [
+            Retained::into_super(Retained::into_super(program)),
+            Retained::into_super(Retained::into_super(assistant_path.clone())),
+            Retained::into_super(Retained::into_super(choose)),
+            Retained::into_super(Retained::into_super(question)),
+        ];
 
         Controls {
             window,
+            pages,
             opacity,
             opacity_text,
             blur,
@@ -569,33 +769,150 @@ impl SettingsWindow {
             duration_text,
             font,
             size,
-            size_text,
             theme_text,
             status_bar,
-            limits,
-            limits_text,
-            claude_path,
+            kube,
+            assistant,
+            sign_in,
+            state,
+            program,
+            assistant_path,
             help: RefCell::default(),
+            ask,
+            limits,
+            black_out,
+            preview,
             login,
             restore_tabs,
             notify,
             confirm_close,
             color_code,
+            check_updates,
             dock_icon,
             recorder,
         }
     }
 }
 
-const HELP: &str = "\
-Crust finds Claude Code by itself in the usual places. Enter a path here if yours is somewhere else.
+/// Puts controls on a page. `top` is their distance from the upper edge.
+struct Sheet<'a> {
+    view: &'a NSView,
+    target: &'a AnyObject,
+    mtm: MainThreadMarker,
+}
 
-It can also be a script. This one asks the Claude Code in a virtual machine over SSH:";
+impl Sheet<'_> {
+    fn add(&self, view: &NSView, x: f64, top: f64, w: f64, h: f64) {
+        view.setFrame(rect(x, SIZE.height - top - h, w, h));
+        self.view.addSubview(view);
+    }
+
+    fn label(&self, text: &str, top: f64) -> Retained<NSTextField> {
+        let l = NSTextField::labelWithString(&NSString::from_str(text), self.mtm);
+        l.setAlignment(NSTextAlignment::Right);
+        self.add(&l, 0.0, top + 3.0, LABEL, 18.0);
+        l
+    }
+
+    /// Changes later.
+    fn text(&self, x: f64, top: f64, w: f64) -> Retained<NSTextField> {
+        let l = NSTextField::labelWithString(ns_string!(""), self.mtm);
+        l.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        self.add(&l, x, top + 3.0, w, 18.0);
+        l
+    }
+
+    fn hint(&self, text: &str, top: f64) -> Retained<NSTextField> {
+        let l = self.text(FIELD, top - 3.0, SIZE.width - FIELD - 24.0);
+        l.setStringValue(&NSString::from_str(text));
+        l.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        l.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        l
+    }
+
+    /// With its value next to it.
+    fn slider(
+        &self,
+        range: &std::ops::RangeInclusive<f64>,
+        action: Sel,
+        top: f64,
+    ) -> (Retained<NSSlider>, Retained<NSTextField>) {
+        let s = unsafe {
+            NSSlider::sliderWithValue_minValue_maxValue_target_action(
+                *range.start(),
+                *range.start(),
+                *range.end(),
+                Some(self.target),
+                Some(action),
+                self.mtm,
+            )
+        };
+        self.add(&s, FIELD, top + 1.0, 230.0, 22.0);
+        (s, self.text(FIELD + 240.0, top, 60.0))
+    }
+
+    fn button(&self, title: &str, action: Sel, x: f64, top: f64, w: f64) -> Retained<NSButton> {
+        let title = NSString::from_str(title);
+        let b = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &title,
+                Some(self.target),
+                Some(action),
+                self.mtm,
+            )
+        };
+        self.add(&b, x, top, w, 28.0);
+        b
+    }
+
+    fn checkbox(&self, title: &str, action: Sel, top: f64) -> Retained<NSButton> {
+        let title = NSString::from_str(title);
+        let b = unsafe {
+            NSButton::checkboxWithTitle_target_action(
+                &title,
+                Some(self.target),
+                Some(action),
+                self.mtm,
+            )
+        };
+        self.add(&b, FIELD, top + 2.0, SIZE.width - FIELD - 24.0, 20.0);
+        b
+    }
+
+    fn menu(&self, action: Sel, x: f64, top: f64, w: f64) -> Retained<NSPopUpButton> {
+        let m = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(self.mtm),
+            NSRect::ZERO,
+            false,
+        );
+        unsafe {
+            m.setTarget(Some(self.target));
+            m.setAction(Some(action));
+        }
+        self.add(&m, x - 2.0, top, w, 28.0);
+        m
+    }
+}
+
+fn add_size(menu: &NSPopUpButton, points: isize, place: isize) {
+    menu.insertItemWithTitle_atIndex(&NSString::from_str(&format!("{points} pt")), place);
+    if let Some(item) = menu.itemAtIndex(place) {
+        item.setTag(points);
+    }
+}
+
+const HELP: &str = "\
+Crust finds NAME by itself in the usual places. Enter a path here if yours is somewhere else.
+
+It can also be a script. This one asks the NAME in a virtual machine over SSH:";
 
 const HELP_BELOW: &str = "\
-Put in your user and machine, save it as ~/claude-vm.sh, for example, and run chmod +x on it. SSH has to work without a password, and Claude Code has to be signed in over there.
+Put in your user and machine, save it as ~/PROGRAM-vm.sh, for example, and run chmod +x on it. SSH has to work without a password, and NAME has to be signed in over there.";
 
+const HELP_KEYCHAIN: &str = "\
 If that is a Mac, sign in over SSH, even if you already are, because SSH cannot read its keychain:";
+
+const HELP_LOGIN: &str = "This signs in over there without a browser:";
 
 fn fixed_width_fonts(mtm: MainThreadMarker) -> Vec<Retained<NSString>> {
     let families = NSFontManager::sharedFontManager(mtm).availableFontFamilies();

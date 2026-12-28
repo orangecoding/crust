@@ -7,6 +7,7 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 
 use crate::input::Mods;
+use crate::markdown::Span;
 use crate::theme::{Rgb, Theme};
 
 pub fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
@@ -69,6 +70,65 @@ pub fn draw_text(
     string.drawInRect(rect(area.origin.x, y, area.size.width, height));
 }
 
+/// How a paragraph looks.
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    pub size: f64,
+    pub strong: bool,
+    /// Room above it, and between its lines.
+    pub above: f64,
+    pub spacing: f64,
+}
+
+/// A paragraph without a line break at its end, and where each of the pieces went.
+pub fn paragraph(
+    is_item: bool,
+    spans: &[Span],
+    look: Look,
+    color: &NSColor,
+) -> (Retained<NSMutableAttributedString>, Vec<NSRange>) {
+    let style = NSMutableParagraphStyle::new();
+    style.setParagraphSpacingBefore(look.above);
+    style.setLineSpacing(look.spacing);
+    let whole = NSMutableAttributedString::new();
+    if is_item {
+        const INDENT: f64 = 14.0;
+        let stop = unsafe {
+            NSTextTab::initWithTextAlignment_location_options(
+                NSTextTab::alloc(),
+                NSTextAlignment::Left,
+                INDENT,
+                &NSDictionary::new(),
+            )
+        };
+        style.setTabStops(Some(&NSArray::from_retained_slice(&[stop])));
+        style.setHeadIndent(INDENT);
+        let dot = NSFont::systemFontOfSize(look.size);
+        whole.appendAttributedString(&text("•\t", &dot, color, NSTextAlignment::Left));
+    }
+    let mut ranges = Vec::new();
+    for span in spans {
+        let (regular, semibold) = unsafe { (NSFontWeightRegular, NSFontWeightSemibold) };
+        let weight = if look.strong || span.bold {
+            semibold
+        } else {
+            regular
+        };
+        let font = if span.code {
+            NSFont::monospacedSystemFontOfSize_weight(look.size - 1.0, weight)
+        } else {
+            NSFont::systemFontOfSize_weight(look.size, weight)
+        };
+        let piece = text(&span.text, &font, color, NSTextAlignment::Left);
+        ranges.push(NSRange::new(whole.length(), piece.length()));
+        whole.appendAttributedString(&piece);
+    }
+    let all = NSRange::new(0, whole.length());
+    // SAFETY: The attribute gets a value of the type it is documented with.
+    unsafe { whole.addAttribute_value_range(NSParagraphStyleAttributeName, &style, all) };
+    (whole, ranges)
+}
+
 /// A tinted SF Symbol.
 pub fn symbol(name: &str, size: f64, color: &NSColor) -> Option<Retained<NSImage>> {
     let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
@@ -81,6 +141,29 @@ pub fn symbol(name: &str, size: f64, color: &NSColor) -> Option<Retained<NSImage
     let tint =
         NSImageSymbolConfiguration::configurationWithPaletteColors(&NSArray::from_slice(&[color]));
     image.imageWithSymbolConfiguration(&look.configurationByApplyingConfiguration(&tint))
+}
+
+/// The sign of the line that asks: three prompts, one after the other.
+pub fn draw_chevrons(area: NSRect, colors: [&NSColor; 3]) {
+    let unit = area.size.height / 18.0;
+    let at = |x: f64, y: f64| {
+        NSPoint::new(
+            area.origin.x + x * unit,
+            area.origin.y + area.size.height / 2.0 + y * unit,
+        )
+    };
+    for (i, color) in colors.into_iter().enumerate() {
+        let x = 2.0 + 7.0 * i as f64;
+        let path = NSBezierPath::new();
+        path.moveToPoint(at(x, -6.0));
+        path.lineToPoint(at(x + 5.0, 0.0));
+        path.lineToPoint(at(x, 6.0));
+        path.setLineWidth(2.8 * unit);
+        path.setLineCapStyle(NSLineCapStyle::Round);
+        path.setLineJoinStyle(NSLineJoinStyle::Round);
+        color.setStroke();
+        path.stroke();
+    }
 }
 
 pub fn mods(event: &NSEvent) -> Mods {

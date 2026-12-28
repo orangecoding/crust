@@ -34,6 +34,8 @@ pub struct Uniforms {
     pub extent: [f32; 2],
     /// Size of the window.
     pub size: [f32; 2],
+    /// From the upper left corner of the terminal to what is seen of it.
+    pub shift: [f32; 2],
     pub top: f32,
     pub bottom: f32,
     pub corner: f32,
@@ -181,13 +183,14 @@ pub struct Stage {
 
 impl Stage {
     /// Sets the stage exactly over `window`. `terminal` is the picture of what is between the
-    /// `top` and `bottom` bars, whose heights are in points.
+    /// `top` and `bottom` bars, whose heights are in points. It can be higher than that, and then
+    /// the upper edge hides `lift` points of it.
     pub fn new(
         kind: Animation,
         kit: &Later,
         window: &NSWindow,
         terminal: Rc<Buffer>,
-        (top, bottom): (f64, f64),
+        (top, bottom, lift): (f64, f64, f64),
         seed: f32,
     ) -> Option<Stage> {
         let shaders = kit.wait().as_ref()?;
@@ -229,6 +232,7 @@ impl Stage {
             ],
             extent: [px(area.size.width), px(area.size.height)],
             size: [px(w), px(h)],
+            shift: [0.0, px(lift)],
             top: px(top),
             bottom: px(bottom),
             corner: px(corner_radius(&bars)),
@@ -395,6 +399,7 @@ mod tests {
             origin: [-(MARGIN as f32); 2],
             extent: [wide as f32, high as f32],
             size: [w as f32, h as f32],
+            shift: [0.0; 2],
             top: 20.0,
             bottom: 20.0,
             corner: 12.0,

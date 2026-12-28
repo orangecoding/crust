@@ -3,6 +3,7 @@
 use objc2_foundation::{NSString, NSUserDefaults};
 
 use crate::hotkey::Hotkey;
+use crate::limits::Assistant;
 use crate::profile::Profile;
 use crate::theme::Theme;
 
@@ -60,6 +61,9 @@ impl Animation {
     }
 }
 
+/// Stands in for the name of an assistant.
+pub const NOBODY: &str = "None";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub theme_name: String,
@@ -69,10 +73,22 @@ pub struct Settings {
     pub opacity: f64,
     pub blur: f64,
     pub status_bar: bool,
-    /// Whether the status bar shows how much of the limits of Claude Code is used up.
+    /// Whether the status bar shows the cluster kubectl would use.
+    pub kube: bool,
+    /// The one assistant that answers questions and whose limits are shown. `None` for no AI at all.
+    pub assistant: Option<Assistant>,
+    /// Whether the status bar shows how much of its limits is used up.
     pub limits: bool,
+    /// Whether Command-K asks it. Otherwise that clears the buffer.
+    pub ask: bool,
+    /// Whether passwords and keys are blacked out before anything is sent to it.
+    pub black_out: bool,
+    /// Whether to show what is sent before every question.
+    pub preview: bool,
     /// Where Claude Code is, or a script that calls it. Empty if Crust should find it.
     pub claude_path: String,
+    /// The same for Codex.
+    pub codex_path: String,
     pub dock_icon: bool,
     pub start_at_login: bool,
     /// Whether the tabs come back in their directories after a restart.
@@ -83,6 +99,8 @@ pub struct Settings {
     pub confirm_close: bool,
     /// Whether code in vi and nano gets colors.
     pub color_code: bool,
+    /// Whether to look for new versions of Crust.
+    pub check_updates: bool,
     pub animation: Animation,
     /// How long each animation takes in seconds, in the order of `Animation::ALL`. What suits a
     /// fade is far too short for a black hole, so every one has its own.
@@ -100,14 +118,21 @@ impl Default for Settings {
             opacity: 0.75,
             blur: 20.0,
             status_bar: true,
+            kube: true,
+            assistant: Some(Assistant::default()),
             limits: true,
+            ask: true,
+            black_out: true,
+            preview: false,
             claude_path: String::new(),
+            codex_path: String::new(),
             dock_icon: true,
             start_at_login: true,
             restore_tabs: true,
             notify: true,
             confirm_close: true,
             color_code: true,
+            check_updates: true,
             animation: Animation::default(),
             durations: Animation::ALL.map(Animation::usual_duration),
             hotkey: None,
@@ -125,13 +150,54 @@ fn duration_key(animation: Animation) -> Option<&'static str> {
     }
 }
 
-/// Can be there before anything else has been saved, for those who use `defaults write`.
-pub fn claude_path(prefs: &NSUserDefaults) -> String {
-    let path = prefs.stringForKey(&NSString::from_str("claudePath"));
+fn path(prefs: &NSUserDefaults, key: &str) -> String {
+    let path = prefs.stringForKey(&NSString::from_str(key));
     path.map(|p| p.to_string()).unwrap_or_default()
 }
 
+/// On, unless somebody has switched it off.
+fn switch(prefs: &NSUserDefaults, key: &str) -> bool {
+    let key = NSString::from_str(key);
+    prefs.objectForKey(&key).is_none() || prefs.doubleForKey(&key) != 0.0
+}
+
 impl Settings {
+    /// For the first start. These can be there before anything else has been saved, for those who
+    /// use `defaults write`.
+    pub fn first(prefs: &NSUserDefaults) -> Settings {
+        Settings {
+            claude_path: path(prefs, "claudePath"),
+            codex_path: path(prefs, "codexPath"),
+            check_updates: switch(prefs, "checkUpdates"),
+            ..Settings::default()
+        }
+    }
+
+    /// Where the selected assistant is, see `claude_path`.
+    pub fn assistant_path(&self) -> &str {
+        self.assistant.map_or("", |a| self.path_of(a))
+    }
+
+    pub fn path_of(&self, assistant: Assistant) -> &str {
+        match assistant {
+            Assistant::Claude => &self.claude_path,
+            Assistant::Codex => &self.codex_path,
+        }
+    }
+
+    pub fn set_assistant_path(&mut self, path: &str) {
+        match self.assistant {
+            Some(Assistant::Claude) => self.claude_path = path.into(),
+            Some(Assistant::Codex) => self.codex_path = path.into(),
+            None => {}
+        }
+    }
+
+    /// Whom Command-K asks, if anybody.
+    pub fn asks(&self) -> Option<Assistant> {
+        self.assistant.filter(|_| self.ask)
+    }
+
     /// Applies whatever a profile specifies and keeps the rest.
     pub fn adopt(&mut self, profile: Profile) {
         self.theme_name = profile.name;
@@ -159,7 +225,7 @@ impl Settings {
             let key = NSString::from_str(key);
             prefs.objectForKey(&key).map(|_| prefs.doubleForKey(&key))
         };
-        let switch = |key: &str| number(key).is_none_or(|v| v != 0.0);
+        let switch = |key: &str| switch(prefs, key);
         let within = |v: f64, r: std::ops::RangeInclusive<f64>| v.clamp(*r.start(), *r.end());
 
         let theme = Theme::parse(&text("theme")?)?;
@@ -177,14 +243,24 @@ impl Settings {
             opacity: within(number("opacity").unwrap_or(d.opacity), OPACITY),
             blur: within(number("blur").unwrap_or(d.blur), BLUR),
             status_bar: switch("statusBar"),
+            kube: switch("kubernetes"),
+            assistant: match text("limitsOf").as_deref() {
+                Some(NOBODY) => None,
+                name => Some(name.and_then(Assistant::from_name).unwrap_or_default()),
+            },
             limits: switch("claudeLimits"),
-            claude_path: claude_path(prefs),
+            ask: switch("askAI"),
+            black_out: switch("blackOutSecrets"),
+            preview: number("showBeforeSending").is_some_and(|v| v != 0.0),
+            claude_path: path(prefs, "claudePath"),
+            codex_path: path(prefs, "codexPath"),
             dock_icon: switch("dockIcon"),
             start_at_login: switch("startAtLogin"),
             restore_tabs: switch("restoreTabs"),
             notify: switch("notify"),
             confirm_close: switch("confirmClose"),
             color_code: switch("colorCode"),
+            check_updates: switch("checkUpdates"),
             animation: text("animation")
                 .and_then(|a| Animation::from_name(&a))
                 .unwrap_or_default(),
@@ -205,9 +281,15 @@ impl Settings {
         text("theme", &self.theme.serialize());
         text("font", &self.font);
         text("animation", self.animation.name());
-        match self.claude_path.as_str() {
-            "" => prefs.removeObjectForKey(&NSString::from_str("claudePath")),
-            path => text("claudePath", path),
+        text("limitsOf", self.assistant.map_or(NOBODY, Assistant::name));
+        for (key, path) in [
+            ("claudePath", &self.claude_path),
+            ("codexPath", &self.codex_path),
+        ] {
+            match path.as_str() {
+                "" => prefs.removeObjectForKey(&NSString::from_str(key)),
+                path => text(key, path),
+            }
         }
         number("fontSize", self.font_size);
         number("opacity", self.opacity);
@@ -219,13 +301,18 @@ impl Settings {
         }
         for (key, on) in [
             ("statusBar", self.status_bar),
+            ("kubernetes", self.kube),
             ("claudeLimits", self.limits),
+            ("askAI", self.ask),
+            ("blackOutSecrets", self.black_out),
+            ("showBeforeSending", self.preview),
             ("dockIcon", self.dock_icon),
             ("startAtLogin", self.start_at_login),
             ("restoreTabs", self.restore_tabs),
             ("notify", self.notify),
             ("confirmClose", self.confirm_close),
             ("colorCode", self.color_code),
+            ("checkUpdates", self.check_updates),
         ] {
             prefs.setBool_forKey(on, &NSString::from_str(key));
         }
@@ -256,18 +343,35 @@ mod tests {
             NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&suite)).unwrap();
         prefs.removePersistentDomainForName(&suite);
         assert_eq!(Settings::load(&prefs), None);
+        assert_eq!(Settings::first(&prefs), Settings::default());
+        // Somebody could not wait.
+        prefs.setBool_forKey(false, &NSString::from_str("checkUpdates"));
+        let codex = NSString::from_str("~/codex");
+        unsafe { prefs.setObject_forKey(Some(&codex), &NSString::from_str("codexPath")) };
+        let first = Settings::first(&prefs);
+        assert_eq!(
+            (first.codex_path.as_str(), first.check_updates),
+            ("~/codex", false)
+        );
 
         let mut s = Settings {
             opacity: 0.4,
             status_bar: false,
+            kube: false,
             limits: false,
+            ask: false,
+            black_out: false,
+            preview: true,
+            assistant: Some(Assistant::Codex),
             claude_path: "~/claude-vm.sh".into(),
+            codex_path: "~/codex-vm.sh".into(),
             dock_icon: false,
             start_at_login: false,
             restore_tabs: false,
             notify: false,
             confirm_close: false,
             color_code: false,
+            check_updates: false,
             animation: Animation::BlackHole,
             durations: [0.0, 0.3, 2.5, 1.0],
             hotkey: Some(Hotkey {
@@ -282,6 +386,14 @@ mod tests {
 
         s.hotkey = None;
         s.claude_path.clear();
+        assert_eq!(s.assistant_path(), "~/codex-vm.sh");
+        s.set_assistant_path("");
+        s.save(&prefs);
+        assert_eq!(Settings::load(&prefs), Some(s.clone()));
+
+        s.assistant = None;
+        s.set_assistant_path("~/nobody");
+        assert_eq!(s.assistant_path(), "");
         s.save(&prefs);
         assert_eq!(Settings::load(&prefs), Some(s));
 
@@ -297,6 +409,12 @@ mod tests {
             "notify",
             "confirmClose",
             "colorCode",
+            "checkUpdates",
+            "limitsOf",
+            "askAI",
+            "blackOutSecrets",
+            "showBeforeSending",
+            "kubernetes",
             "animation",
             "blackHoleDuration",
         ] {
@@ -304,7 +422,9 @@ mod tests {
         }
         let old = Settings::load(&prefs).unwrap();
         assert!(old.start_at_login && old.restore_tabs && old.notify);
-        assert!(old.confirm_close && old.color_code);
+        assert!(old.confirm_close && old.color_code && old.check_updates);
+        assert!(old.kube && old.asks() == Some(Assistant::Claude));
+        assert!(old.black_out && !old.preview);
         assert!(old.dock_icon && old.animation == Animation::Fade);
         assert_eq!(old.durations[2], Settings::default().durations[2]);
         prefs.removePersistentDomainForName(&suite);

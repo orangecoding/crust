@@ -333,6 +333,18 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
+/// Writes an argument the way a shell reads it as one word.
+pub fn quote(argument: &str) -> String {
+    if argument.is_empty() {
+        "''".into()
+    } else if argument.starts_with('=') {
+        quote_path(argument)
+    } else {
+        // Options are full of them, and only at the start of a word they mean something.
+        quote_path(argument).replace("\\=", "=")
+    }
+}
+
 /// Writes a path the way a shell reads it as one word, whatever is in the name of the file.
 pub fn quote_path(path: &str) -> String {
     let mut quoted = String::new();

@@ -101,6 +101,11 @@ impl Summary {
     }
 }
 
+/// Only the branch, which takes no time.
+pub fn branch(directory: &Path) -> Option<String> {
+    Some(head(&find(directory)?.data)?.0)
+}
+
 /// Collects everything about the repository around a directory. Takes a few milliseconds, or
 /// seconds in a huge repository. While git runs, its process id is in `pid`.
 pub fn summarize(directory: &Path, pid: &AtomicI32) -> Option<Summary> {

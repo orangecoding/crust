@@ -2,6 +2,27 @@
 
 What is new in Crust, latest version first. The downloads are on the [releases page](https://github.com/orangecoding/crust/releases).
 
+## 2.0.0 (2026-12-28)
+
+### New
+
+- Cmd+K asks Claude Code or Codex about what is in the terminal. Return alone asks what is going on. A command in the answer goes to the prompt, with a label that says whether it only reads. You press Return to run it, and the AI sees nothing of the output unless you press Cmd+K and ask again. Cmd+N begins a new chat, and Cmd+Return goes on in Claude Code itself. It uses the login you already have there, and Crust blacks out passwords and keys before anything is sent.
+- Crust tells you when there is a new version, and what is new in it. It looks four times a day and installs nothing by itself. "Look for new versions" in the settings switches it off.
+- Tabs can be dragged to another place, and a double click gives them a name. Cmd+Shift+T brings back the one you closed last.
+- Cmd+T in a tab with an SSH connection opens another one on the same server. If a connection breaks, Return is enough to get back.
+- The port of a dev server appears in its tab, for example `:3000`. A click opens it in the browser.
+- The status bar can show the limits of Codex instead of those of Claude Code.
+- The status bar shows the Kubernetes context and namespace, in red if it looks like production. "With the Kubernetes context and namespace" in the settings switches it off.
+- If a `kubectl port-forward`, `logs -f` or `exec` breaks off, Return is enough to start it again.
+- Cmd+click on a pod in a list offers its logs, its description and a shell. The command goes to the prompt and nothing runs by itself.
+
+### Changed
+
+- Cmd+Shift+K clears the buffer now, because Cmd+K asks. If you choose "None" under AI in the settings, Cmd+K clears it like before.
+- The settings are smaller and have four tabs: General, Window, Appearance and AI. The questions and the limits belong to one agent, which you choose under AI.
+- With several tabs, dragging one sideways moves the tab and no longer the window. Drag it up or down for that, or take the status bar.
+- After a restart the tabs also have their names back, and those with a connection to a server or a pod have the command for it at the prompt.
+
 ## 1.3.0 (2026-12-28)
 
 ### New

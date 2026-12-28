@@ -12,6 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::kube::{self, Pod};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::Term;
@@ -33,6 +34,8 @@ const EDGES: usize = 8;
 pub enum Target {
     Web(String),
     File(PathBuf, Option<Position>),
+    /// Has a menu, there is no single thing to open.
+    Pod(Pod),
 }
 
 /// Line and column in a file, counted from one.
@@ -59,6 +62,35 @@ impl Link {
             && self.start.column.max(self.end.column) <= term.last_column()
             && read(term, self.start, self.end).0 == self.text
     }
+}
+
+/// The pod at a cell. The lines above tell how to reach it, and `more` is asked for those that are
+/// not in the grid.
+pub fn pod<T>(term: &mut Term<T>, at: Point, mut more: impl FnMut(&mut Term<T>)) -> Option<Link> {
+    let line = |term: &Term<T>, at: Point| {
+        let (start, end) = (term.line_search_left(at), term.line_search_right(at));
+        (read(term, start, end), start.line)
+    };
+    let ((text, points), top) = line(term, at);
+    let at = points.iter().position(|p| *p == at)?;
+    let mut next = top - 1;
+    let above = std::iter::from_fn(|| {
+        if next < term.topmost_line() {
+            more(term);
+        }
+        (next >= term.topmost_line()).then(|| {
+            let ((text, _), top) = line(term, Point::new(next, Column(0)));
+            next = top - 1;
+            text.into_iter().collect::<String>().trim_end().to_string()
+        })
+    });
+    let (pod, range) = kube::pod_at(&text, at, above)?;
+    Some(Link {
+        target: Target::Pod(pod),
+        start: points[range.start],
+        end: points[range.end - 1],
+        text: text[range].to_vec(),
+    })
 }
 
 /// The text around a cell, copied so that the terminal does not have to wait for the disk.
@@ -285,6 +317,14 @@ fn position(text: &[char]) -> (Option<Position>, usize) {
     }
 }
 
+/// A file somebody has written about, perhaps with a line number: `src/main.rs:12`.
+pub fn named_file(text: &str, directory: &Path) -> Option<Target> {
+    let chars: Vec<char> = text.chars().collect();
+    let here = [directory.to_path_buf()];
+    let (target, range) = find_path(&chars, 0, &|name| find_file(name, &here))?;
+    (range == (0..chars.len())).then_some(target)
+}
+
 fn find_file(name: &str, directories: &[PathBuf]) -> Option<PathBuf> {
     let look = |name: &str| {
         if let Some(rest) = name.strip_prefix('~') {
@@ -316,6 +356,7 @@ pub fn open(target: &Target) {
                 workspace.openURL(&url);
             }
         }
+        Target::Pod(_) => {}
         Target::File(path, position) => {
             // A link leads to what it points to, whatever its own name looks like.
             let path = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
@@ -597,6 +638,14 @@ mod tests {
     fn file_names_count_from_the_directory() {
         let here = [PathBuf::from("/usr"), PathBuf::from("/System")];
         let find = |name: &str| find_file(name, &here);
+        let named = |text| named_file(text, Path::new("/usr"));
+        let place = Some(Position {
+            line: 12,
+            column: None,
+        });
+        let env = Target::File("/usr/bin/env".into(), place);
+        assert_eq!(named("bin/env:12"), Some(env));
+        assert_eq!((named("bin/env -i"), named("ls")), (None, None));
         assert_eq!(find("bin/env"), Some("/usr/bin/env".into()));
         assert_eq!(find("b/bin/env"), Some("/usr/bin/env".into()));
         assert_eq!(find("Library/Fonts"), Some("/System/Library/Fonts".into()));

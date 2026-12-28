@@ -12,7 +12,8 @@ use objc2_foundation::*;
 
 use crate::app::app;
 use crate::git::Summary;
-use crate::limits::{Limits, Used};
+use crate::kube::Context;
+use crate::limits::{Assistant, Limits, Used};
 use crate::metrics::{Sample, format_bytes};
 use crate::theme::Rgb;
 use crate::ui::{bar_color, color, draw_text, font, rect, symbol, text};
@@ -29,13 +30,19 @@ const GAP: f64 = 8.0;
 const BRANCH: f64 = 240.0;
 /// With everything around it, a branch may be shortened to this before others have to go.
 const SHORT_BRANCH: f64 = 120.0;
+/// Icon and gaps of the cluster.
+const KUBE: f64 = 29.0;
 /// Length of the bars for the limits.
 const METER: f64 = 36.0;
 
 pub struct Ivars {
     samples: RefCell<VecDeque<Sample>>,
     git: RefCell<Option<Summary>>,
+    kube: RefCell<Option<Context>>,
+    kube_area: Cell<NSRect>,
     limits: Cell<Limits>,
+    /// Whose limits these are.
+    owner: Cell<Assistant>,
     /// Where the limits were drawn last. There, a tooltip has more to say.
     limits_area: Cell<NSRect>,
     clock: Retained<NSDateFormatter>,
@@ -74,10 +81,15 @@ define_class!(
             &self,
             _view: &NSView,
             _tag: NSToolTipTag,
-            _point: NSPoint,
+            point: NSPoint,
             _data: *mut std::ffi::c_void,
         ) -> Retained<NSString> {
-            self.explain_limits()
+            let area = self.ivars().kube_area.get();
+            if self.mouse_inRect(point, area) {
+                self.explain_kube()
+            } else {
+                self.explain_limits()
+            }
         }
     }
 );
@@ -90,7 +102,10 @@ impl StatusBar {
         let ivars = Ivars {
             samples: RefCell::default(),
             git: RefCell::default(),
+            kube: RefCell::default(),
+            kube_area: Cell::default(),
             limits: Cell::default(),
+            owner: Cell::default(),
             limits_area: Cell::new(NSRect::ZERO),
             clock,
         };
@@ -114,37 +129,60 @@ impl StatusBar {
         }
     }
 
-    pub fn set_limits(&self, limits: Limits) {
-        if self.ivars().limits.replace(limits) != limits {
+    pub fn set_kube(&self, context: Option<Context>) {
+        if *self.ivars().kube.borrow() != context {
+            self.ivars().kube.replace(context);
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    pub fn set_limits(&self, owner: Assistant, limits: Limits) {
+        let iv = self.ivars();
+        let same = iv.owner.replace(owner) == owner;
+        if iv.limits.replace(limits) != limits || !same {
             self.setNeedsDisplay(true);
         }
     }
 
     fn explain_limits(&self) -> Retained<NSString> {
         let limits = self.ivars().limits.get();
-        let line = |name: &str, used: Used| {
+        let line = |used: Used| {
             let reset = used.resets.map(|at| {
                 let at = NSDate::dateWithTimeIntervalSince1970(at);
                 format!(", resets {}", self.ivars().clock.stringFromDate(&at))
             });
             let percent = used.percent;
+            let name = used.name();
             format!("{name}: {percent:.0}% used{}", reset.unwrap_or_default())
         };
-        let lines: Vec<String> = limits
-            .each()
-            .map(|(_, name, used)| line(name, used))
-            .collect();
-        NSString::from_str(&format!("Claude Code\n{}", lines.join("\n")))
+        let lines: Vec<String> = limits.each().map(line).collect();
+        let owner = self.ivars().owner.get().name();
+        NSString::from_str(&format!("{owner}\n{}", lines.join("\n")))
     }
 
-    /// The tooltip belongs to the bars alone. Setting it anew closes one that is open, so that
-    /// happens only when they have moved.
-    fn place_tooltip(&self, area: NSRect) {
-        if self.ivars().limits_area.replace(area) != area {
+    /// The names in full, there is not always room for them.
+    fn explain_kube(&self) -> Retained<NSString> {
+        let context = self.ivars().kube.borrow().clone().unwrap_or_default();
+        let namespace = context.namespace.as_deref().unwrap_or("default");
+        NSString::from_str(&format!(
+            "Kubernetes\nContext: {}\nCluster: {}\nNamespace: {namespace}",
+            context.name, context.cluster
+        ))
+    }
+
+    /// Only two parts have a tooltip. Setting them anew closes one that is open, so that happens
+    /// only when they have moved.
+    fn place_tooltips(&self, limits: NSRect, kube: NSRect) {
+        let iv = self.ivars();
+        let same = iv.limits_area.replace(limits) == limits;
+        if iv.kube_area.replace(kube) != kube || !same {
             self.removeAllToolTips();
-            if area.size.width > 0.0 {
-                let owner: &AnyObject = self;
-                unsafe { self.addToolTipRect_owner_userData(area, owner, std::ptr::null_mut()) };
+            for area in [limits, kube] {
+                if area.size.width > 0.0 {
+                    let owner: &AnyObject = self;
+                    let nothing = std::ptr::null_mut();
+                    unsafe { self.addToolTipRect_owner_userData(area, owner, nothing) };
+                }
             }
         }
     }
@@ -166,6 +204,13 @@ impl StatusBar {
             (summary, numbers, branch, total)
         });
         let git_total = git.as_ref().map_or(0.0, |g| g.3);
+        let kube = self.ivars().kube.borrow();
+        let kube = kube.as_ref().map(|context| {
+            let label = context.label();
+            let name = width(&label).min(BRANCH);
+            (context, label, name)
+        });
+        let kube_total = kube.as_ref().map_or(0.0, |k| KUBE + k.2);
         let mut pen = Pen {
             x: 12.0,
             height: bounds.size.height,
@@ -176,13 +221,15 @@ impl StatusBar {
         self.draw_measures(&mut pen, &ansi);
         let left = pen.x + 8.0;
 
-        // If it gets tight, the graphs become smaller and go. Then the branch is shortened, and at
+        // If it gets tight, the graphs become smaller and go. Then the names are shortened, and at
         // last the limits lose their numbers and disappear.
         let limits = self.ivars().limits.get();
-        let free = bounds.size.width - left - git_total;
-        let needs = |detail| limits_width(&limits, detail);
+        let free = bounds.size.width - left - git_total - kube_total;
+        let owner = self.ivars().owner.get().short_name();
+        let needs = |detail| limits_width(&limits, owner, detail);
         let detail = limits.each().next().and_then(|_| {
-            let short = free + git_total - git_total.min(SHORT_BRANCH);
+            let shorter = |total: f64| total - total.min(SHORT_BRANCH);
+            let short = free + shorter(git_total) + shorter(kube_total);
             if free - needs(Detail::Full) >= GRAPHS * (GRAPH + GAP) {
                 return Some(Detail::Full);
             }
@@ -202,20 +249,29 @@ impl StatusBar {
         let edge = bounds.size.width - limits_total;
         if let Some(detail) = detail {
             pen.x = edge;
-            pen.limits(&limits, detail, settings.theme.fg, [green, yellow, red]);
+            let name = (detail == Detail::Full).then_some(owner);
+            pen.limits(
+                &limits,
+                name,
+                detail,
+                settings.theme.fg,
+                [green, yellow, red],
+            );
         }
-        self.place_tooltip(match detail {
+        let limits_area = match detail {
             Some(_) => rect(edge, 0.0, limits_total, bounds.size.height),
             None => NSRect::ZERO,
-        });
+        };
 
-        if let Some((summary, numbers, branch, total)) = git {
-            let start = edge - total;
-            // What does not fit between the clock and the edge is cut from the name.
-            let missing = (after_clock - start).max(0.0);
-            if branch - missing < 40.0_f64.min(branch) {
-                return;
-            }
+        let names = [
+            kube.as_ref().map(|k| (KUBE, k.2)),
+            git.as_ref().map(|g| (g.3 - g.2, g.2)),
+        ];
+        let [kube_room, git_room] = share(edge - after_clock, names);
+        let mut start = edge;
+        if let Some((summary, numbers, branch, total)) = &git
+            && let Some(room) = git_room
+        {
             let tint = if summary.conflicts > 0 {
                 red
             } else if summary.is_clean() {
@@ -223,11 +279,29 @@ impl StatusBar {
             } else {
                 yellow
             };
-            pen.x = start + missing;
+            start -= total - branch + room;
+            pen.x = start;
             pen.icon("arrow.triangle.branch", tint);
-            pen.place(&summary.branch, branch - missing, tint);
-            pen.text(&numbers, "", tint);
+            pen.place(&summary.branch, room, tint);
+            pen.text(numbers, "", tint);
         }
+        let mut kube_area = NSRect::ZERO;
+        if let Some((context, label, _)) = &kube
+            && let Some(room) = kube_room
+        {
+            // Whoever sees red should think twice.
+            let tint = if context.is_production() {
+                red
+            } else {
+                ansi[12]
+            };
+            start -= KUBE + room;
+            pen.x = start;
+            pen.icon("helm", tint);
+            pen.place(label, room, tint);
+            kube_area = rect(start, 0.0, KUBE + room, bounds.size.height);
+        }
+        self.place_tooltips(limits_area, kube_area);
     }
 
     /// CPU, memory, network and time.
@@ -286,6 +360,36 @@ fn width(s: &str) -> f64 {
     line.size().width.ceil()
 }
 
+/// Distributes the room between the clock and the limits among the names of the cluster and the
+/// branch. Each comes with the room for what belongs to it, and gets what is left for the name
+/// itself. The branch is the first to give way, because the wrong cluster does more harm.
+fn share(room: f64, wanted: [Option<(f64, f64)>; 2]) -> [Option<f64>; 2] {
+    /// Below that, a name says nothing any more.
+    const LEAST: f64 = 40.0;
+    let [mut kube, mut git] = wanted;
+    loop {
+        let total: f64 = [kube, git]
+            .iter()
+            .flatten()
+            .map(|(rest, name)| rest + name)
+            .sum();
+        let mut missing = (total - room).max(0.0);
+        for (_, name) in [&mut git, &mut kube].into_iter().flatten() {
+            let cut = missing.min(*name - LEAST.min(*name));
+            *name -= cut;
+            missing -= cut;
+        }
+        if missing <= 0.0 {
+            return [kube, git].map(|w| w.map(|(_, name)| name));
+        }
+        if git.is_some() {
+            (kube, git) = (wanted[0], None);
+        } else {
+            return [None, None];
+        }
+    }
+}
+
 /// How much is shown of the limits.
 #[derive(Clone, Copy, PartialEq)]
 enum Detail {
@@ -294,19 +398,17 @@ enum Detail {
     BarsOnly,
 }
 
-const OWNER: &str = "Claude";
-
-fn limits_width(limits: &Limits, detail: Detail) -> f64 {
+fn limits_width(limits: &Limits, owner: &str, detail: Detail) -> f64 {
     // A line and a gap, and for each bar its label and what the pen leaves behind.
     let name = match detail {
-        Detail::Full => width(OWNER) + 9.0,
+        Detail::Full => width(owner) + 9.0,
         _ => 0.0,
     };
     let number = match detail {
         Detail::BarsOnly => 4.0,
         _ => width("100%") + 9.0,
     };
-    let bars = limits.each().map(|(label, ..)| width(label) + 6.0);
+    let bars = limits.each().map(|used| width(&used.label()) + 6.0);
     12.0 + name + bars.map(|w| w + METER + 6.0 + number).sum::<f64>()
 }
 
@@ -378,18 +480,26 @@ impl Pen {
     }
 
     /// `colors` are for plenty, little and hardly anything left.
-    fn limits(&mut self, limits: &Limits, detail: Detail, fg: Rgb, colors: [Rgb; 3]) {
+    fn limits(
+        &mut self,
+        limits: &Limits,
+        owner: Option<&str>,
+        detail: Detail,
+        fg: Rgb,
+        colors: [Rgb; 3],
+    ) {
         self.separator();
-        if detail == Detail::Full {
-            self.text(OWNER, "", fg);
+        if let Some(owner) = owner {
+            self.text(owner, "", fg);
         }
-        for (label, _, used) in limits.each() {
+        for used in limits.each() {
             let tint = match used.percent {
                 p if p >= 90.0 => colors[2],
                 p if p >= 70.0 => colors[1],
                 _ => colors[0],
             };
-            self.place(label, width(label), fg);
+            let label = used.label();
+            self.place(&label, width(&label), fg);
             self.x -= 3.0;
             let share = (used.percent / 100.0).clamp(0.0, 1.0);
             let thick = 6.0;
@@ -421,5 +531,25 @@ impl Pen {
             NSBezierPath::fillRect(rect(self.x + 1.0, 5.0, 1.0, self.height - 10.0));
         }
         self.x += 12.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cluster_stays_longer_than_the_branch() {
+        let both = [Some((30.0, 100.0)), Some((50.0, 200.0))];
+        assert_eq!(share(400.0, both), [Some(100.0), Some(200.0)]);
+        assert_eq!(share(300.0, both), [Some(100.0), Some(120.0)]);
+        assert_eq!(share(200.0, both), [Some(80.0), Some(40.0)]);
+        assert_eq!(share(150.0, both), [Some(100.0), None]);
+        assert_eq!(share(80.0, both), [Some(50.0), None]);
+        assert_eq!(share(60.0, both), [None, None]);
+        // Short names are not cut at all.
+        assert_eq!(share(60.0, [None, Some((50.0, 10.0))]), [None, Some(10.0)]);
+        assert_eq!(share(59.0, [None, Some((50.0, 10.0))]), [None, None]);
+        assert_eq!(share(10.0, [None, None]), [None, None]);
     }
 }

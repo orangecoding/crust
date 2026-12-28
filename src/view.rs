@@ -6,9 +6,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::{TermMode, viewport_to_point};
+use alacritty_terminal::term::{Term, TermMode, viewport_to_point};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
@@ -25,7 +25,8 @@ use crate::click::{self, Next, Walk};
 use crate::font::FontSet;
 use crate::git;
 use crate::input::{self, Action, Key, Mods, MouseKind, Protocol};
-use crate::links::{self, Excerpt, Link};
+use crate::kube::Pod;
+use crate::links::{self, Excerpt, Link, Target};
 use crate::renderer::{Look, Renderer};
 use crate::session::{GridSize, Session};
 use crate::theme::Rgb;
@@ -118,6 +119,19 @@ define_class!(
             true
         }
 
+        // The cursor shows where the keyboard is, here or in the line that asks.
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            self.request_frame();
+            true
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            self.request_frame();
+            true
+        }
+
         #[unsafe(method(mouseDownCanMoveWindow))]
         fn mouse_down_can_move_window(&self) -> bool {
             false
@@ -181,6 +195,14 @@ define_class!(
                 NSCursor::IBeamCursor()
             };
             self.addCursorRect_cursor(self.bounds(), &cursor);
+        }
+
+        #[unsafe(method(suggestCommand:))]
+        fn suggest_command(&self, item: &NSMenuItem) {
+            let command = item.representedObject();
+            if let Some(command) = command.and_then(|c| c.downcast::<NSString>().ok()) {
+                app().suggest(command.to_string());
+            }
         }
 
         #[unsafe(method(keyDown:))]
@@ -270,7 +292,10 @@ define_class!(
             if let Some(link) = self.ivars().pressed.take() {
                 // Moving away before letting go is the usual way to change one's mind.
                 if self.link_at(event.locationInWindow()).as_ref() == Some(&link) {
-                    links::open(&link.target);
+                    match &link.target {
+                        Target::Pod(pod) => self.show_pod(pod, event),
+                        target => links::open(target),
+                    }
                 }
                 return;
             }
@@ -607,6 +632,25 @@ impl TerminalView {
         }
     }
 
+    /// How far to move up if there is no room for the lower `hidden` points.
+    pub fn lift<T>(&self, term: &Term<T>, hidden: f64) -> f64 {
+        let grid = term.grid();
+        let line = self.grid_size().cell_height as f64 / self.scale();
+        let (offset, history) = (grid.display_offset(), grid.history_size());
+        if offset > 0 {
+            // Scrolled up, and the first line of all has to be within reach. The archive always
+            // leaves more lines above than are hidden here.
+            return hidden.min((history - offset) as f64 * line);
+        }
+        let last = (0..grid.screen_lines() as i32).rev().map(Line);
+        let mut last = last.take_while(|l| *l > grid.cursor.point.line);
+        let last = last.find(|l| !grid[*l].is_clear());
+        let used = last.unwrap_or(grid.cursor.point.line).0 + 1;
+        let room = self.bounds().size.height - hidden - PADDING.1;
+        let lines = ((used as f64 * line + PADDING.1 - room) / line).ceil();
+        (lines * line).clamp(0.0, hidden)
+    }
+
     /// Schedules a redraw for the next screen refresh. Several calls in between count as one.
     pub fn request_frame(&self) {
         self.ivars().needs_frame.set(true);
@@ -660,6 +704,15 @@ impl TerminalView {
     }
 
     /// Hands the current state of the terminal to the GPU, short of the final go.
+    fn has_keyboard(&self) -> bool {
+        let Some(window) = self.window().filter(|w| w.isKeyWindow()) else {
+            return false;
+        };
+        let first = window.firstResponder();
+        let first = first.and_then(|f| f.downcast::<NSView>().ok());
+        first.is_some_and(|f| std::ptr::eq::<NSView>(&*f, &**self))
+    }
+
     fn start_frame(&self) -> Option<()> {
         let iv = self.ivars();
         let app = try_app()?;
@@ -671,7 +724,7 @@ impl TerminalView {
         let mut look = Look {
             theme: &settings.theme,
             opacity: settings.opacity,
-            focused: self.window().is_some_and(|w| w.isKeyWindow()),
+            focused: self.has_keyboard(),
             marked: &marked,
             padding: ((PADDING.0 * scale) as f32, (PADDING.1 * scale) as f32),
             link: None,
@@ -720,6 +773,7 @@ impl TerminalView {
         if let Some(frame) = iv.drawing.take() {
             iv.buffers.borrow_mut().show(frame.buffer);
             iv.last_frame.set(Instant::now());
+            app().keep_in_view();
             self.trim_later();
         }
     }
@@ -777,6 +831,11 @@ impl TerminalView {
         };
         // While a sequence is unfinished the input method decides about every key.
         if self.ivars().marked.borrow().is_empty() {
+            let plain = !(m.cmd || m.ctrl || m.alt || m.shift);
+            if code == input::key::ESCAPE && plain && app().ask_line().escape(&session) {
+                return;
+            }
+            app().ask_line().user_types();
             if m.shift && matches!(code, input::key::PAGE_UP | input::key::PAGE_DOWN) {
                 let page = if code == input::key::PAGE_UP {
                     Scroll::PageUp
@@ -865,7 +924,40 @@ impl TerminalView {
         let here = session.directory();
         let top = here.as_deref().and_then(git::find).map(|r| r.top);
         let directories: Vec<_> = here.into_iter().chain(top).collect();
-        excerpt?.link(&directories)
+        let pod = || {
+            let offset = session.term.lock().grid().display_offset();
+            let pod = session.pod_at(to_grid(&hit, offset));
+            self.trim_later();
+            pod
+        };
+        excerpt?.link(&directories).or_else(pod)
+    }
+
+    /// Lets the user choose what to do with a pod. While a program is running, the command goes to
+    /// a new tab, which has to be told about the clusters.
+    fn show_pod(&self, pod: &Pod, event: &NSEvent) {
+        let Some(session) = app().active() else {
+            return;
+        };
+        let kubeconfig = session.kubeconfig();
+        let elsewhere = !session.takes_commands();
+        let kubeconfig = kubeconfig.filter(|k| elsewhere && !k.is_empty());
+        let menu = NSMenu::new(self.mtm());
+        // Otherwise it would switch off the title, but only that has nobody to go to.
+        menu.setAutoenablesItems(false);
+        let add = |title: &str, action| {
+            let (title, none) = (NSString::from_str(title), ns_string!(""));
+            unsafe { menu.addItemWithTitle_action_keyEquivalent(&title, action, none) }
+        };
+        add(&pod.title(), None).setEnabled(false);
+        for (title, command) in pod.commands(kubeconfig.as_deref()) {
+            let item = add(title, Some(sel!(suggestCommand:)));
+            unsafe {
+                item.setTarget(Some(self));
+                item.setRepresentedObject(Some(&NSString::from_str(&command)));
+            }
+        }
+        NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
     }
 
     fn look_for_link(&self, wanted: bool, pointer: NSPoint) {

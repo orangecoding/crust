@@ -1,7 +1,7 @@
 //! One shell with its terminal state. Every tab owns one.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::fs::File;
@@ -11,11 +11,12 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Term, TermMode};
@@ -26,7 +27,12 @@ use polling::{PollMode, Poller};
 use crate::activity::Activity;
 use crate::archive::{self, Archive};
 use crate::click::Program;
+use crate::connection::Connection;
+use crate::context::{self, Source};
+use crate::kube;
+use crate::links::{self, Link};
 use crate::signals::{Requests, Scanner, Signal};
+use crate::ssh;
 use crate::syntax::nano_title;
 
 /// Lines of scrollback per tab.
@@ -107,10 +113,26 @@ pub struct Session {
     pty: File,
     /// Process id of the shell.
     shell: i32,
+    /// Where the shell was last. Once it has ended, nobody can ask it any more.
+    last_directory: RefCell<Option<PathBuf>>,
     /// The part of the scrollback nobody is looking at.
     archive: RefCell<Archive>,
     /// Title set by the running program, if any.
     pub title: RefCell<Option<String>>,
+    /// What the user calls this tab. Goes before everything else.
+    pub name: RefCell<Option<String>>,
+    /// The server this tab is on, or should be on again.
+    pub connection: RefCell<Connection>,
+    /// The value of `KUBECONFIG` in this tab, if anybody knows it, and the program that was asked
+    /// last.
+    kubeconfig: RefCell<Option<String>>,
+    asked: Cell<i32>,
+    /// The last command Crust has put at the prompt.
+    suggested: RefCell<String>,
+    /// The line at the prompt when the user pressed Return last. What is below it is the output.
+    entered: RefCell<String>,
+    /// Ports on which the programs in this tab wait for connections.
+    pub ports: RefCell<Vec<u16>>,
     pub activity: RefCell<Activity>,
     keyboard_requests: Arc<Requests>,
 }
@@ -176,8 +198,16 @@ impl Session {
             waiting,
             pty: pty_handle,
             shell,
+            last_directory: RefCell::default(),
             archive: RefCell::new(Archive::new(SCROLLBACK)),
             title: RefCell::new(None),
+            name: RefCell::default(),
+            connection: RefCell::default(),
+            kubeconfig: RefCell::new(kube::initial_setting()),
+            asked: Cell::default(),
+            suggested: RefCell::default(),
+            entered: RefCell::default(),
+            ports: RefCell::default(),
             activity: RefCell::default(),
             keyboard_requests,
         })
@@ -198,6 +228,7 @@ impl Session {
 
     /// Sends what the user typed. Jumps back to the prompt and drops the selection first.
     pub fn type_bytes(&self, bytes: Vec<u8>) {
+        self.connection.borrow_mut().user_types();
         {
             let mut term = self.term.lock();
             term.selection = None;
@@ -247,6 +278,15 @@ impl Session {
         let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
         selection.update(end, Side::Right);
         term.selection = Some(selection);
+    }
+
+    /// The pod at a cell. In a long list, the command that has printed it is far up.
+    pub fn pod_at(&self, at: Point) -> Option<Link> {
+        let term = &mut *self.term.lock();
+        let mut archive = self.archive.borrow_mut();
+        links::pod(term, at, |term| {
+            archive.unpack(term, term.history_size() + 1)
+        })
     }
 
     pub fn clear_scrollback(&self) {
@@ -299,7 +339,213 @@ impl Session {
 
     /// Where the user would be once the running program is over.
     pub fn shell_directory(&self) -> Option<PathBuf> {
-        process_directory(self.shell)
+        if let Some(now) = process_directory(self.shell) {
+            self.last_directory.replace(Some(now));
+        }
+        self.last_directory.borrow().clone()
+    }
+
+    /// Process id of the shell.
+    pub fn shell(&self) -> i32 {
+        self.shell
+    }
+
+    /// Whether ssh runs here. What git and others do with it does not count.
+    pub fn is_elsewhere(&self) -> bool {
+        self.running().as_deref() == Some("ssh")
+    }
+
+    /// The command to type again if the connection of the running program breaks.
+    fn connected(&self) -> Option<String> {
+        let pid = self.foreground()?;
+        let name = process_name(pid)?;
+        let is_kubectl = kube::PROGRAMS.contains(&name.as_str());
+        // Otherwise it is only a part of the command, and nobody knows the rest.
+        if !(is_kubectl || name == "ssh") || !uses_terminal(pid) {
+            return None;
+        }
+        let Call {
+            arguments,
+            kubeconfig,
+        } = process_arguments(pid)?;
+        if is_kubectl {
+            kube::again(&arguments, kubeconfig.flatten().as_deref())
+        } else {
+            Some(ssh::command(&arguments))
+        }
+    }
+
+    /// Learns from the running program which clusters kubectl would use here. The shell itself
+    /// does not tell what it hands on to programs.
+    fn learn_kubeconfig(&self) {
+        let Some(pid) = self.foreground().filter(|p| *p != self.shell) else {
+            return;
+        };
+        if self.asked.get() == pid {
+            return;
+        }
+        let known = process_arguments(pid).and_then(|call| call.kubeconfig);
+        // Without an answer it may still be the shell that is about to start it.
+        self.asked.set(if known.is_some() { pid } else { 0 });
+        if let Some(kubeconfig) = known
+            && !kube::is_only_for_this(&self.last_lines())
+        {
+            self.kubeconfig.replace(kubeconfig.or(Some(String::new())));
+        }
+    }
+
+    /// The value of `KUBECONFIG`, empty for none. `None` if nobody knows it yet.
+    pub fn kubeconfig(&self) -> Option<String> {
+        self.kubeconfig.borrow().clone()
+    }
+
+    /// Whether the shell waits for a command, here or on a server.
+    pub fn takes_commands(&self) -> bool {
+        self.is_elsewhere() || self.running().is_none() && self.reads_keys()
+    }
+
+    /// Puts a command at the prompt, for the user to look at and to run. It takes the place of one
+    /// that came the same way and is still there.
+    pub fn suggest(&self, command: String) {
+        let before = self.suggested.replace(command.clone());
+        let mut keys = String::new();
+        if !before.is_empty() && self.last_lines().trim_end().ends_with(&before) {
+            keys = "\x7f".repeat(before.chars().count());
+        }
+        self.type_bytes((keys + &command).into_bytes());
+    }
+
+    /// Puts a command at the prompt instead of whatever is there.
+    pub fn suggest_instead(&self, command: String) {
+        self.suggested.replace(command.clone());
+        // Control-U empties the line in every shell, and in those that only read whole lines.
+        self.type_bytes(format!("\x15{command}").into_bytes());
+    }
+
+    /// The command that opens another shell on the server this tab is on.
+    pub fn another_connection(&self) -> Option<String> {
+        let pid = self.is_elsewhere().then(|| self.foreground())??;
+        ssh::another(&process_arguments(pid)?.arguments)
+    }
+
+    /// Follows the connection to a server or a pod. `over` says that the last command has just ended.
+    pub fn watch_connection(&self, over: bool) {
+        let at_prompt = || self.running().is_none() && self.reads_keys();
+        let overdue = self.connection.borrow().is_overdue(Instant::now());
+        self.learn_kubeconfig();
+        if let Some(command) = self.connected() {
+            self.connection.borrow_mut().is_open(command);
+        } else if over || overdue && at_prompt() {
+            self.connection.borrow_mut().is_over(|| self.last_lines());
+        }
+        // Typed any earlier, it would show up twice.
+        let waits = self.connection.borrow().is_waiting();
+        if waits && at_prompt() {
+            let prepared = self.connection.borrow_mut().take_prepared();
+            if let Some(prepared) = prepared {
+                let end = if prepared.run { "\r" } else { "" };
+                self.suggested.replace(prepared.command.clone());
+                self.write(format!("{}{end}", prepared.command).into_bytes());
+            }
+        }
+    }
+
+    /// The user presses Return.
+    pub fn entered(&self) {
+        let mut connection = self.connection.borrow_mut();
+        connection.user_entered(|| self.last_lines(), Instant::now());
+        drop(connection);
+        let line = self.cursor_line();
+        // Return alone only makes some room, the output from before is still the last one.
+        let nothing = self.entered.borrow().starts_with(&line);
+        if !nothing && !self.mode().contains(TermMode::ALT_SCREEN) {
+            self.entered.replace(line);
+        }
+    }
+
+    /// The line with the cursor, for example the prompt with what is typed there.
+    pub fn cursor_line(&self) -> String {
+        let lines = self.last_lines();
+        lines.lines().last().unwrap_or_default().trim_end().into()
+    }
+
+    /// Where the shell of this tab is, if that is not on this Mac.
+    pub fn far(&self) -> Option<String> {
+        let command = self.connected()?;
+        if self.is_elsewhere() {
+            let server = ssh::server(&command)?;
+            return Some(format!("{server} over SSH"));
+        }
+        command.contains(" exec ").then(|| "inside a pod".into())
+    }
+
+    /// Whether what is typed now is a password.
+    pub fn asks_for_password(&self) -> bool {
+        if self.running().is_none() {
+            return false;
+        }
+        let mut settings: libc::termios = unsafe { mem::zeroed() };
+        let known = unsafe { libc::tcgetattr(self.pty.as_raw_fd(), &mut settings) } == 0;
+        let lines = settings.c_lflag & libc::ICANON != 0;
+        known && lines && settings.c_lflag & libc::ECHO == 0
+            || context::is_password_prompt(&self.cursor_line())
+    }
+
+    /// What a question to the assistant is most likely about: the selection, else the last command
+    /// with its output, else what is on the screen.
+    pub fn excerpt(&self) -> (Source, String) {
+        let at_prompt = {
+            let line = self.cursor_line();
+            let is_back = !line.is_empty() && self.entered.borrow().starts_with(&line);
+            is_back || self.far().is_none() && self.running().is_none()
+        };
+        let term = &mut *self.term.lock();
+        if let Some(text) = term.selection_to_string()
+            && !text.trim().is_empty()
+        {
+            return (Source::Selection, text);
+        }
+        let up_to_cursor = |term: &Term<Proxy>, top: Line| {
+            let cursor = term.grid().cursor.point.line;
+            // The prompt that waits for the next command says nothing about the last one.
+            let end = if at_prompt { cursor - 1 } else { cursor };
+            let (start, end) = (
+                Point::new(top, Column(0)),
+                Point::new(end, term.last_column()),
+            );
+            if end.line < top {
+                return String::new();
+            }
+            term.bounds_to_string(start, end)
+        };
+        if !term.mode().contains(TermMode::ALT_SCREEN) {
+            let entered = self.entered.borrow();
+            let find = |term: &Term<Proxy>| {
+                context::last_output(&up_to_cursor(term, term.topmost_line()), &entered)
+            };
+            let mut output = find(term);
+            if output.is_none() && !entered.is_empty() {
+                self.archive.borrow_mut().unpack(term, usize::MAX);
+                output = find(term);
+            }
+            if let Some(output) = output {
+                return (Source::Output, output);
+            }
+            return (Source::Screen, up_to_cursor(term, Line(0)));
+        }
+        let end = Point::new(term.bottommost_line(), term.last_column());
+        let start = Point::new(Line(0), Column(0));
+        (Source::Screen, term.bounds_to_string(start, end))
+    }
+
+    /// The text up to the line of the cursor, but not all of it.
+    fn last_lines(&self) -> String {
+        const LINES: i32 = 15;
+        let term = self.term.lock();
+        let cursor = term.grid().cursor.point.line;
+        let top = (cursor - LINES).max(term.topmost_line());
+        let start = Point::new(top, Column(0));
+        term.bounds_to_string(start, Point::new(cursor, term.last_column()))
     }
 
     /// The running program, or `None` while the shell waits for input.
@@ -337,8 +583,12 @@ impl Session {
         known && settings.c_lflag & libc::ICANON == 0
     }
 
-    /// Text for the tab: the program's own title, else its name, else the directory.
+    /// Text for the tab: what the user calls it, else the program's own title, else its name, else
+    /// the directory.
     pub fn label(&self) -> String {
+        if let Some(name) = &*self.name.borrow() {
+            return name.clone();
+        }
         if let Some(title) = self
             .title
             .borrow()
@@ -544,6 +794,68 @@ fn process_name(pid: i32) -> Option<String> {
     (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
 }
 
+/// Whether a program neither reads from nor writes to anything but a terminal.
+fn uses_terminal(pid: i32) -> bool {
+    // `struct vnode_fdinfowithpath` from `sys/proc_info.h`, and where the path is in it.
+    const WITH_PATH: i32 = 2;
+    const SIZE: usize = 1200;
+    const PATH: usize = 176;
+    [0, 1].into_iter().all(|file| {
+        let mut info = [0u8; SIZE];
+        let out = info.as_mut_ptr().cast();
+        let got = unsafe { libc::proc_pidfdinfo(pid, file, WITH_PATH, out, SIZE as i32) };
+        got as usize == SIZE && info[PATH..].starts_with(b"/dev/tty")
+    })
+}
+
+/// How a program was called.
+struct Call {
+    /// Beginning with its own name.
+    arguments: Vec<String>,
+    /// The value of `KUBECONFIG`, if it has one. Nothing at all if macOS keeps that secret, which
+    /// it does for its own programs.
+    kubeconfig: Option<Option<String>>,
+}
+
+fn process_arguments(pid: i32) -> Option<Call> {
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut ask = |out: *mut c_void, size: &mut usize| {
+        let nothing = std::ptr::null_mut();
+        unsafe { libc::sysctl(name.as_mut_ptr(), 3, out, size, nothing, 0) == 0 }
+    };
+    let mut size = 0;
+    if !ask(std::ptr::null_mut(), &mut size) {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    if !ask(buf.as_mut_ptr().cast(), &mut size) {
+        return None;
+    }
+    buf.truncate(size);
+    read_arguments(&buf)
+}
+
+/// The system answers with the number of arguments, the path of the program, some zeros and then
+/// the arguments. Behind them is the environment, of which only one variable is anybody's business.
+fn read_arguments(answer: &[u8]) -> Option<Call> {
+    let (count, rest) = answer.split_first_chunk()?;
+    let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+    let path = rest.iter().position(|b| *b == 0)?;
+    let start = path + rest[path..].iter().position(|b| *b != 0)?;
+    let text = |a: &[u8]| String::from_utf8_lossy(a).into_owned();
+    let mut all = rest[start..].split(|b| *b == 0);
+    let arguments: Vec<String> = all.by_ref().take(count).map(text).collect();
+    let mut environment = all.take_while(|v| !v.is_empty()).peekable();
+    let kubeconfig = environment.peek().is_some().then(|| {
+        let value = environment.find_map(|v| v.strip_prefix(b"KUBECONFIG="));
+        value.filter(|v| !v.is_empty()).map(text)
+    });
+    (arguments.len() == count).then_some(Call {
+        arguments,
+        kubeconfig,
+    })
+}
+
 fn process_directory(pid: i32) -> Option<PathBuf> {
     unsafe {
         let mut info: libc::proc_vnodepathinfo = mem::zeroed();
@@ -558,7 +870,7 @@ fn process_directory(pid: i32) -> Option<PathBuf> {
 }
 
 /// Apps started from the Finder have no LANG, and without it umlauts turn into question marks.
-fn system_language() -> String {
+pub fn system_language() -> String {
     let locale = NSLocale::currentLocale();
     let country = locale
         .regionCode()
@@ -575,10 +887,10 @@ fn system_language() -> String {
 mod tests {
     use super::*;
     use crate::click::{self, Next, Walk};
-    use alacritty_terminal::index::Line;
+    use crate::links::Target;
     use alacritty_terminal::vte::ansi::{Color, NamedColor};
     use std::sync::mpsc::{Receiver, channel};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     const SIZE: GridSize = GridSize {
         cols: 40,
@@ -698,6 +1010,127 @@ mod tests {
     }
 
     #[test]
+    fn knows_how_a_program_was_called() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .args(["5", "0"])
+            .env("SECRET", "x")
+            .spawn()
+            .unwrap();
+        let call = process_arguments(child.id() as i32).unwrap();
+        // macOS keeps the environment of its own programs secret, but not that of others.
+        let own = process_arguments(std::process::id() as i32).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(call.arguments, ["/bin/sleep", "5", "0"]);
+        assert_eq!((call.kubeconfig, own.kubeconfig.is_some()), (None, true));
+        assert!(process_arguments(-1).is_none());
+        let empty = b"\x03\0\0\0/bin/x\0\0\0x\0\0last\0HOME=/\0";
+        let call = read_arguments(empty).unwrap();
+        assert_eq!(call.arguments, ["x", "", "last"]);
+        assert_eq!(call.kubeconfig, Some(None));
+        let set = b"\x01\0\0\0/bin/x\0\0x\0A=1\0KUBECONFIG=/a:/b\0B=2\0\0";
+        let set = read_arguments(set).unwrap();
+        assert_eq!(set.kubeconfig, Some(Some("/a:/b".into())));
+        assert!(read_arguments(b"\x03\0\0\0/bin/x\0\0x").is_none());
+    }
+
+    #[test]
+    fn a_name_goes_before_everything_else() {
+        let (s, _rx) = sh("sleep 5");
+        s.title.replace(Some("root@ubuntu".into()));
+        assert_eq!(s.label(), "root@ubuntu");
+        s.name.replace(Some("deploy".into()));
+        assert_eq!(s.label(), "deploy");
+    }
+
+    #[test]
+    fn remembers_where_the_shell_was() {
+        let (s, _rx) = sh("read x");
+        wait("directory", || s.shell_directory().is_some());
+        s.type_bytes("\r".into());
+        wait("the shell has ended", || {
+            process_directory(s.shell).is_none()
+        });
+        assert_eq!(s.shell_directory(), Some("/usr".into()));
+    }
+
+    #[test]
+    fn puts_a_command_at_the_prompt() {
+        let (tx, _rx) = channel();
+        let shell = tty::Shell::new("/bin/zsh".into(), vec!["-f".into()]);
+        let notify = move |_, _| {
+            let _ = tx.send(());
+        };
+        let s = Session::spawn(1, SIZE, Some("/usr".into()), Some(shell), true, notify).unwrap();
+        s.connection.borrow_mut().offer("echo of''fered".into());
+        wait("offered", || {
+            s.watch_connection(false);
+            screen(&s).contains("echo of''fered")
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!screen(&s).contains("offered"), "it waits for Return");
+        s.type_bytes("\r".into());
+        wait("accepted", || screen(&s).contains("offered"));
+        s.connection.borrow_mut().open("echo op''ened".into());
+        wait("runs by itself", || {
+            s.watch_connection(false);
+            screen(&s).contains("opened")
+        });
+    }
+
+    #[test]
+    fn knows_the_last_output() {
+        let (s, _events) = sh("PS1='> ' exec zsh -f");
+        wait("prompt", || s.cursor_line() == ">");
+        let run = |command: &str| {
+            s.write(command.as_bytes().to_vec());
+            wait("typed", || s.cursor_line().ends_with(command));
+            s.entered();
+            s.write(&b"\r"[..]);
+            wait("done", || s.takes_commands() && s.cursor_line() == ">");
+        };
+        run("echo before");
+        // More than what is not packed away.
+        run("seq 1 3000");
+        wait("all of it", || screen(&s).contains("3000"));
+        s.trim();
+        let (source, text) = s.excerpt();
+        assert_eq!(source, Source::Output);
+        assert!(text.starts_with("> seq 1 3000\n1\n2\n"), "{text:.60}");
+        assert!(text.trim_end().ends_with("\n3000"));
+
+        // Return alone changes nothing, and a command without output makes the screen count.
+        s.entered();
+        s.write(&b"\r"[..]);
+        assert_eq!(s.excerpt().0, Source::Output);
+        run("true");
+        let (source, text) = s.excerpt();
+        assert_eq!(source, Source::Screen);
+        assert!(text.contains("3000") && text.trim_end().ends_with("> true"));
+
+        s.select_all();
+        assert_eq!(s.excerpt().0, Source::Selection);
+    }
+
+    #[test]
+    fn knows_when_a_password_is_typed() {
+        let (s, _events) =
+            sh("echo go; read a; stty -echo; read b; stty echo; printf 'Password: '; read c");
+        wait("start", || screen(&s).contains("go"));
+        s.write(&b"a\r"[..]);
+        // The shell in the test is one, and those do not ask for passwords.
+        let hidden = || {
+            let mut settings: libc::termios = unsafe { mem::zeroed() };
+            unsafe { libc::tcgetattr(s.pty.as_raw_fd(), &mut settings) };
+            settings.c_lflag & libc::ECHO == 0
+        };
+        wait("no echo", hidden);
+        assert!(!s.asks_for_password());
+        let (s, _events) = sh("exec python3 -c 'import getpass; getpass.getpass()'");
+        wait("getpass", || s.asks_for_password());
+    }
+
+    #[test]
     fn closing_a_session_ends_its_program() {
         let (s, _rx) = sh("exec sleep 60");
         wait("sleep", || s.running().is_some());
@@ -731,6 +1164,33 @@ mod tests {
         let text = screen(&s);
         let numbers: Vec<u32> = text.lines().filter_map(|l| l.trim().parse().ok()).collect();
         assert_eq!(numbers, (1..=2000).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_long_list_still_belongs_to_its_command() {
+        let row = "seq 1 900 | sed 's/.*/web-&  1\\/1  Running  0  3d/'";
+        let script =
+            format!("echo '> kubectl get pods -n shop'; echo 'NAME  READY'; {row}; read x");
+        let (s, _rx) = sh(&script);
+        wait("the list", || screen(&s).contains("web-900 "));
+        // This unpacks everything, and the lines keep their numbers when they are packed again.
+        let row = screen(&s).lines().position(|l| l.contains("web-890 "));
+        let at = Point::new(s.term.lock().topmost_line() + row.unwrap(), Column(2));
+        s.trim();
+        assert!(s.term.lock().history_size() < 300);
+        let link = s.pod_at(at).unwrap();
+        let Target::Pod(pod) = link.target else {
+            panic!("not a pod")
+        };
+        assert_eq!(pod.title(), "web-890 in shop");
+        assert_eq!(
+            (link.start, link.end),
+            (
+                Point::new(at.line, Column(0)),
+                Point::new(at.line, Column(6))
+            )
+        );
+        assert_eq!(s.pod_at(Point::new(at.line, Column(12))), None);
     }
 
     #[test]

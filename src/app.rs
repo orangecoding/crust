@@ -4,7 +4,7 @@ use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use alacritty_terminal::event::Event;
 use block2::RcBlock;
@@ -16,36 +16,72 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 
 use crate::activity::{self, Call, Change};
-use crate::config::{self, Animation, FONT_SIZES, Settings};
+use crate::askline::AskLine;
+use crate::config::{Animation, FONT_SIZES, Settings};
 use crate::effects::{self, Toggle};
 use crate::git;
 use crate::hotkey::{self, Hotkey, Registration};
-use crate::limits::{self, Limits};
+use crate::kube;
+use crate::limits::{self, Assistant, Limits};
 use crate::login;
 use crate::metrics::Sampler;
+use crate::news::NewsWindow;
 use crate::notices;
+use crate::ports;
 use crate::profile;
 use crate::renderer;
 use crate::session::{self, GridSize, News, Session};
-use crate::settings::SettingsWindow;
+use crate::settings::{Page, SettingsWindow};
 use crate::signals::{self, Signal, State};
 use crate::stage::{Kit, Later, Stage};
 use crate::statusbar::{self, StatusBar};
-use crate::tabbar::TabBar;
+use crate::tabbar::{Tab, TabBar};
+use crate::talk::{Notice, Phase};
 use crate::ui::{self, rect};
+use crate::updates::{self, Update};
 use crate::view::{TerminalView, color_reply, set_pasteboard};
 
 /// How often the status bar updates.
 const INTERVAL: f64 = 2.0;
+/// How often to see whether it is time to look for a new version. The Mac may have slept.
+const LOOK: f64 = 600.0;
 /// Tabs to bring back at most. More would only be a sign of something broken.
 const MANY: usize = 30;
+/// Closed tabs that can be opened again.
+const CLOSED: usize = 20;
+
+/// What it takes to bring a tab back.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Place {
+    directory: String,
+    /// Empty if the user has not given it one.
+    name: String,
+    /// Command that leads to the server or pod it was connected to, or empty.
+    connection: String,
+}
+
+impl Place {
+    fn of(session: &Session) -> Place {
+        let directory = session.shell_directory().unwrap_or_default();
+        Place {
+            directory: directory.to_string_lossy().into(),
+            name: session.name.borrow().clone().unwrap_or_default(),
+            connection: (session.connection.borrow().command().cloned()).unwrap_or_default(),
+        }
+    }
+}
 
 pub struct App {
     mtm: MainThreadMarker,
     window: Retained<NSWindow>,
     tab_bar: Retained<TabBar>,
     view: Retained<TerminalView>,
+    /// Around the terminal. It cuts off what has no room while the line that asks is open.
+    frame: Retained<NSView>,
     status_bar: Retained<StatusBar>,
+    ask_line: Retained<AskLine>,
+    /// Asks, and clears the buffer. They share a key if nobody is to be asked.
+    ask_items: OnceCell<[Retained<NSMenuItem>; 2]>,
     title_height: f64,
 
     tabs: RefCell<Vec<Rc<Session>>>,
@@ -53,11 +89,13 @@ pub struct App {
     next_id: Cell<u64>,
     grid: Cell<GridSize>,
     labels_due: Cell<bool>,
-    /// Directories of the tabs as they were saved last, and the selected one.
-    saved_tabs: RefCell<(Vec<String>, usize)>,
+    /// The tabs as they were saved last, and the selected one.
+    saved_tabs: RefCell<(Vec<Place>, usize)>,
+    /// Closed tabs with the position they had, the last one at the end.
+    closed_tabs: RefCell<Vec<(usize, Place)>>,
     git: RefCell<git::Watch>,
     limits: RefCell<limits::Watch>,
-    /// What Claude Code said about its limits last.
+    /// What the assistant said about its limits last.
     limits_answer: Cell<limits::Answer>,
     /// The user is writing a command. What the shell prints meanwhile is only its echo.
     typing: Cell<bool>,
@@ -83,6 +121,11 @@ pub struct App {
     without_terminal: Cell<bool>,
     /// When the Dock icon was last switched on or off, and the window in front at that time.
     dock_switched: Cell<Option<(Instant, isize)>>,
+    kube: RefCell<kube::Watch>,
+    updates: RefCell<updates::Watch>,
+    /// A newer version than this one.
+    update: RefCell<Option<Update>>,
+    news_window: RefCell<Option<Retained<NewsWindow>>>,
     sampler: RefCell<Sampler>,
     timer: RefCell<Option<Retained<NSTimer>>>,
 }
@@ -141,10 +184,7 @@ impl App {
         // Holding a key repeats it instead of offering accents.
         prefs.setBool_forKey(false, ns_string!("ApplePressAndHoldEnabled"));
         let settings = Settings::load(&prefs).unwrap_or_else(|| {
-            let mut s = Settings {
-                claude_path: config::claude_path(&prefs),
-                ..Settings::default()
-            };
+            let mut s = Settings::first(&prefs);
             if let Some(profile) = profile::installed() {
                 s.adopt(profile);
             }
@@ -188,6 +228,9 @@ impl App {
             mtm,
             tab_bar: TabBar::new(mtm),
             status_bar: StatusBar::new(mtm),
+            frame: NSView::new(mtm),
+            ask_line: AskLine::new(mtm),
+            ask_items: OnceCell::new(),
             view,
             window,
             title_height,
@@ -202,6 +245,7 @@ impl App {
             }),
             labels_due: Cell::new(false),
             saved_tabs: RefCell::default(),
+            closed_tabs: RefCell::default(),
             git: RefCell::default(),
             limits: RefCell::default(),
             limits_answer: Cell::default(),
@@ -219,6 +263,10 @@ impl App {
             menu_icon: RefCell::default(),
             without_terminal: Cell::new(false),
             dock_switched: Cell::new(None),
+            kube: RefCell::default(),
+            updates: RefCell::default(),
+            update: RefCell::default(),
+            news_window: RefCell::default(),
             sampler: RefCell::default(),
             timer: RefCell::default(),
         }));
@@ -231,7 +279,14 @@ impl App {
             .window
             .contentView()
             .expect("new windows have a content view");
-        for part in [&*app.view as &NSView, &app.tab_bar, &app.status_bar] {
+        app.frame.setClipsToBounds(true);
+        app.frame.addSubview(&app.view);
+        for part in [
+            &*app.frame as &NSView,
+            &app.tab_bar,
+            &app.status_bar,
+            &app.ask_line,
+        ] {
             root.addSubview(part);
         }
         app.window
@@ -247,7 +302,8 @@ impl App {
             app.show();
         }
         // Comes after the window, which does not need to wait for it.
-        build_menu(mtm);
+        let _ = app.ask_items.set(build_menu(mtm));
+        app.update_ask_items();
         app.update_menu_icon();
         // Not needed before the first use of the hotkey, and starting is busy enough as it is.
         let later = dispatch2::DispatchTime::NOW.time(1_000_000_000);
@@ -258,13 +314,18 @@ impl App {
             if login::sync(wanted, &app.prefs) != wanted {
                 app.change(|s| s.start_at_login = !wanted);
             }
+            app.look_for_update();
+            let look = RcBlock::new(|_: NonNull<NSTimer>| self::app().look_for_update());
+            let timer =
+                unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(LOOK, true, &look) };
+            timer.setTolerance(LOOK / 5.0);
         });
         Ok(())
     }
 
     // Layout and settings
 
-    fn layout(&self) {
+    pub fn layout(&self) {
         let size = self
             .window
             .contentView()
@@ -283,15 +344,73 @@ impl App {
             .setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewMinYMargin);
         self.status_bar
             .setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewMaxYMargin);
-        self.view
-            .setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewHeightSizable);
+        for part in [&*self.view as &NSView, &self.frame] {
+            part.setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewHeightSizable);
+        }
+        self.ask_line
+            .setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewMaxYMargin);
         self.status_bar.setHidden(!settings.status_bar);
         drop(settings);
+        // The terminal keeps the larger part.
+        let ask = self.ask_line.arrange(w, ((h - top - bottom) * 0.6).floor());
         self.tab_bar.setFrame(rect(0.0, h - top, w, top));
         self.status_bar
             .setFrame(rect(0.0, 0.0, w, statusbar::HEIGHT));
+        self.ask_line.setFrame(rect(0.0, bottom, w, ask));
+        // The terminal does not get smaller. Programs would have to draw everything again with
+        // every line of an answer, and what was cleared would come back once the line closes.
+        let below = bottom + ask;
+        self.frame.setAutoresizesSubviews(false);
+        self.frame
+            .setFrame(rect(0.0, below, w, (h - top - below).max(1.0)));
+        self.frame.setAutoresizesSubviews(true);
         self.view
-            .setFrame(rect(0.0, bottom, w, (h - top - bottom).max(1.0)));
+            .setFrameSize(NSSize::new(w, (h - top - bottom).max(1.0)));
+        self.keep_in_view();
+    }
+
+    /// Moves the terminal up as far as it takes to see the last line above the line that asks.
+    pub fn keep_in_view(&self) {
+        let hidden = self.view.frame().size.height - self.frame.frame().size.height;
+        let lift = match self.active() {
+            Some(session) if hidden > 0.0 => self.view.lift(&session.term.lock(), hidden),
+            _ => 0.0,
+        };
+        let place = NSPoint::new(0.0, lift - hidden);
+        if self.view.frame().origin != place {
+            self.view.setFrameOrigin(place);
+        }
+    }
+
+    pub fn ask_line(&self) -> &AskLine {
+        &self.ask_line
+    }
+
+    /// The menu says who will be asked. Without anybody, Command-K clears the buffer as ever.
+    fn update_ask_items(&self) {
+        let Some([ask, clear]) = self.ask_items.get() else {
+            return;
+        };
+        let assistant = self.settings.borrow().asks();
+        if let Some(assistant) = assistant {
+            let title = format!("Ask {}…", assistant.name());
+            ask.setTitle(&NSString::from_str(&title));
+        } else {
+            self.ask_line.close_all();
+        }
+        ask.setHidden(assistant.is_none());
+        let (key, shift) = match assistant {
+            Some(_) => (ns_string!("K"), NSEventModifierFlags::Shift),
+            None => (ns_string!("k"), NSEventModifierFlags::empty()),
+        };
+        // Hidden or not, two items must not have the same one.
+        ask.setKeyEquivalent(if assistant.is_some() {
+            ns_string!("k")
+        } else {
+            ns_string!("")
+        });
+        clear.setKeyEquivalent(key);
+        clear.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | shift);
     }
 
     pub fn settings(&self) -> Ref<'_, Settings> {
@@ -318,17 +437,21 @@ impl App {
         self.status_bar.setNeedsDisplay(true);
         self.window.invalidateShadow();
         self.prepare_animation();
+        self.update_ask_items();
         if let Some(w) = self.settings_window.get() {
-            w.refresh(&self.settings.borrow());
+            w.refresh(&self.settings.borrow(), self.limits_answer.get());
         }
     }
 
-    fn open_settings(&self) {
+    /// Opens the settings, at a certain tab or where they were last.
+    pub fn open_settings(&self, page: Option<Page>) {
         let window = self
             .settings_window
             .get_or_init(|| SettingsWindow::new(self.mtm));
-        window.refresh(&self.settings.borrow());
-        window.explain_limits(self.limits_answer.get());
+        window.refresh(&self.settings.borrow(), self.limits_answer.get());
+        if let Some(page) = page {
+            window.select(page);
+        }
         self.show_alone(|_| window.show());
     }
 
@@ -365,6 +488,8 @@ impl App {
         let mut icon = self.menu_icon.borrow_mut();
         if wanted && icon.is_none() {
             *icon = Some(menu_icon(self.mtm));
+            drop(icon);
+            self.show_update();
         } else if !wanted && let Some(old) = icon.take() {
             NSStatusBar::systemStatusBar().removeStatusItem(&old);
         }
@@ -431,6 +556,85 @@ impl App {
             let size = step.map_or(Settings::default().font_size, |d| s.font_size + d);
             s.font_size = size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
         });
+    }
+
+    // New versions
+
+    fn look_for_update(&self) {
+        let wanted = self.settings.borrow().check_updates;
+        if !wanted || !self.updates.borrow_mut().is_due(SystemTime::now()) {
+            return;
+        }
+        std::thread::spawn(|| {
+            let found = updates::look(env!("CARGO_PKG_VERSION"));
+            on_main(move |app| {
+                let mut watch = app.updates.borrow_mut();
+                watch.answered(SystemTime::now(), found.is_ok());
+                drop(watch);
+                if let Ok(update) = found {
+                    app.set_update(update);
+                }
+            });
+        });
+    }
+
+    pub fn set_check_updates(&self, on: bool) {
+        self.change(|s| s.check_updates = on);
+        if on {
+            self.updates.take();
+            self.look_for_update();
+        } else {
+            self.set_update(None);
+        }
+    }
+
+    pub fn set_update(&self, update: Option<Update>) {
+        // The answer may come after the user has switched it off.
+        let update = update.filter(|_| self.settings.borrow().check_updates);
+        self.update.replace(update);
+        self.show_update();
+    }
+
+    /// The menus always lead to the news. The arrow next to the tabs goes away once they have been
+    /// read, until there is another version.
+    fn show_update(&self) {
+        let version = self.update.borrow().as_ref().map(|u| u.version.clone());
+        let title = match &version {
+            Some(version) => format!("Crust {version} Is Here…"),
+            None => String::new(),
+        };
+        let main = self.ns_app().mainMenu();
+        let first = main.and_then(|m| m.itemAtIndex(0)?.submenu());
+        let icon = self.menu_icon().and_then(|i| i.menu(self.mtm));
+        for menu in [first, icon].into_iter().flatten() {
+            let i = unsafe { menu.indexOfItemWithTarget_andAction(None, Some(sel!(showNews:))) };
+            if let Some(item) = menu.itemAtIndex(i) {
+                item.setTitle(&NSString::from_str(&title));
+                item.setHidden(version.is_none());
+            }
+        }
+        let read = self.prefs.stringForKey(ns_string!("newsRead"));
+        let read = read.map(|r| r.to_string());
+        self.tab_bar.set_news(version.is_some() && version != read);
+    }
+
+    pub fn show_news(&self) {
+        let Some(update) = self.update.borrow().clone() else {
+            return;
+        };
+        let version = NSString::from_str(&update.version);
+        // SAFETY: Preferences can hold a string.
+        unsafe {
+            self.prefs
+                .setObject_forKey(Some(&version), ns_string!("newsRead"))
+        };
+        self.show_update();
+        if let Some(old) = self.news_window.take() {
+            old.close();
+        }
+        let window = NewsWindow::new(self.mtm, &update);
+        self.show_alone(|_| window.show());
+        self.news_window.replace(Some(window));
     }
 
     // Hotkey
@@ -566,7 +770,9 @@ impl App {
             .and_then(|(kit, picture)| {
                 // Different every time.
                 let seed = self.stages.replace(self.stages.get() + 1) % 64;
-                let bars = (self.title_height, bottom);
+                let ask = self.ask_line.frame().size.height;
+                let lift = ask + self.view.frame().origin.y;
+                let bars = (self.title_height, bottom + ask, lift);
                 Stage::new(kind, &kit.1, &self.window, picture, bars, seed as f32)
             });
         *self.stage.borrow_mut() = stage;
@@ -657,36 +863,127 @@ impl App {
         (self.active.get(), self.tabs.borrow().len())
     }
 
-    fn session(&self, id: u64) -> Option<Rc<Session>> {
+    pub fn session(&self, id: u64) -> Option<Rc<Session>> {
         self.tabs.borrow().iter().find(|s| s.id == id).cloned()
     }
 
-    /// Opens a tab in the directory of the current one.
+    /// Opens a tab in the directory of the current one, and on the same server.
     pub fn new_tab(&self) {
         if self.tabs.borrow().is_empty() {
             // The tabs of last time may still be waiting. A single new one would replace them.
             return self.show();
         }
-        let directory = self.active().and_then(|s| s.directory());
-        self.add_tab(directory);
+        let active = self.active();
+        let directory = active.as_ref().and_then(|s| s.directory());
+        let server = active.and_then(|s| s.another_connection());
+        let tab = self.add_tab(directory);
+        if let Some((tab, server)) = tab.zip(server) {
+            tab.connection.borrow_mut().open(server);
+        }
         if !self.is_shown() {
             self.show();
         }
     }
 
+    /// Opens a tab like one that was there before. The way to its server is only put at the prompt,
+    /// because nobody should be connected to anything without having asked for it.
+    fn bring_back(&self, place: &Place) {
+        // A directory that is gone, or on a drive that is not there, leads home.
+        let directory = Some(PathBuf::from(&place.directory)).filter(|d| d.is_dir());
+        let Some(tab) = self.add_tab(directory) else {
+            return;
+        };
+        if !place.name.is_empty() {
+            tab.name.replace(Some(place.name.clone()));
+        }
+        if !place.connection.is_empty() {
+            let command = place.connection.clone();
+            tab.connection.borrow_mut().offer(command);
+        }
+        self.update_labels();
+    }
+
+    /// Puts a command at the prompt, or at that of a new tab if this one is busy. It is up to the
+    /// user to run it.
+    pub fn suggest(&self, command: String) {
+        let Some(session) = self.active() else {
+            return;
+        };
+        if session.takes_commands() {
+            session.suggest(command);
+        } else {
+            self.suggest_in_new_tab(&session, command);
+        }
+    }
+
+    /// The same at the prompt of a new tab, next to a program that is running.
+    pub fn suggest_in_new_tab(&self, beside: &Session, command: String) -> Option<Rc<Session>> {
+        let tab = self.add_tab(beside.directory())?;
+        tab.connection.borrow_mut().prepare(command);
+        Some(tab)
+    }
+
+    /// Opens a tab and runs something in it.
+    pub fn open_with(&self, directory: PathBuf, command: String) {
+        if let Some(tab) = self.add_tab(Some(directory)) {
+            tab.connection.borrow_mut().open(command);
+        }
+    }
+
+    /// Opens the tab that was closed last, where it was.
+    pub fn reopen_tab(&self) {
+        let Some((position, place)) = self.closed_tabs.borrow_mut().pop() else {
+            return;
+        };
+        let before = self.tabs.borrow().len();
+        self.bring_back(&place);
+        if self.tabs.borrow().len() > before {
+            self.move_tab(before, position.min(before));
+        }
+        if !self.is_shown() {
+            self.show();
+        }
+    }
+
+    /// Puts a tab at another position. The selected one stays selected.
+    pub fn move_tab(&self, from: usize, to: usize) {
+        let active = self.active().map(|s| s.id);
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            if from.max(to) >= tabs.len() {
+                return;
+            }
+            let tab = tabs.remove(from);
+            tabs.insert(to, tab);
+            let place = tabs.iter().position(|s| Some(s.id) == active);
+            self.active.set(place.unwrap_or(0));
+        }
+        self.update_labels();
+    }
+
+    /// Without a name, the tab goes back to finding one itself.
+    pub fn rename_tab(&self, id: u64, name: &str) {
+        if let Some(session) = self.session(id) {
+            let name = Some(name.trim()).filter(|n| !n.is_empty());
+            session.name.replace(name.map(String::from));
+            self.update_labels();
+        }
+    }
+
+    /// Gives the keyboard back to the terminal.
+    pub fn focus_terminal(&self) {
+        self.window.makeFirstResponder(Some(&self.view));
+    }
+
     /// Opens the tabs of last time, or a single new one.
     fn open_first_tabs(&self) {
-        let (mut directories, mut selected) = (Vec::new(), 0);
-        if self.settings.borrow().restore_tabs
-            && let Some(saved) = self.prefs.stringArrayForKey(ns_string!("tabs"))
-        {
-            directories = saved.iter().map(|s| PathBuf::from(s.to_string())).collect();
-            directories.truncate(MANY);
+        let (mut places, mut selected) = (Vec::new(), 0);
+        if self.settings.borrow().restore_tabs {
+            places = self.load_tabs();
             selected = self.prefs.integerForKey(ns_string!("selectedTab")).max(0) as usize;
         }
-        for directory in &directories {
-            // One that is gone, or on a drive that is not there, leads home.
-            self.add_tab(Some(directory.clone()).filter(|d| d.is_dir()));
+        for place in &places {
+            self.bring_back(place);
         }
         if self.tabs.borrow().is_empty() {
             self.add_tab(None);
@@ -694,30 +991,55 @@ impl App {
         self.select_tab(selected);
     }
 
+    /// The tabs of last time. Names and connections are in lists of their own, which versions before
+    /// 2.0 did not write.
+    fn load_tabs(&self) -> Vec<Place> {
+        let list = |key: &NSString| {
+            let saved = self.prefs.stringArrayForKey(key);
+            let texts = saved.map(|s| s.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+            texts.unwrap_or_default().into_iter()
+        };
+        let mut names = list(ns_string!("tabNames"));
+        let mut connections = list(ns_string!("tabConnections"));
+        list(ns_string!("tabs"))
+            .take(MANY)
+            .map(|directory| Place {
+                directory,
+                name: names.next().unwrap_or_default(),
+                connection: connections.next().unwrap_or_default(),
+            })
+            .collect()
+    }
+
     /// Remembers the tabs for the next start. Happens all the time, because nobody announces a
     /// crash or a power cut.
     fn save_tabs(&self) {
         let mut now = (Vec::new(), 0);
         if self.settings.borrow().restore_tabs {
-            let tabs = self.tabs.borrow();
-            let directory = |s: &Rc<Session>| s.shell_directory().unwrap_or_default();
-            let directories = tabs.iter().map(directory);
-            now.0 = directories.map(|d| d.to_string_lossy().into()).collect();
+            now.0 = self.tabs.borrow().iter().map(|s| Place::of(s)).collect();
             now.1 = self.active.get();
         }
         if *self.saved_tabs.borrow() == now {
             return;
         }
-        let list: Vec<_> = now.0.iter().map(|d| NSString::from_str(d)).collect();
-        let list = NSArray::from_retained_slice(&list);
-        // SAFETY: A list of strings is what the preferences can hold.
-        unsafe { self.prefs.setObject_forKey(Some(&list), ns_string!("tabs")) };
+        type Part = fn(&Place) -> &str;
+        let parts: [(&NSString, Part); 3] = [
+            (ns_string!("tabs"), |p| &p.directory),
+            (ns_string!("tabNames"), |p| &p.name),
+            (ns_string!("tabConnections"), |p| &p.connection),
+        ];
+        for (key, part) in parts {
+            let list: Vec<_> = now.0.iter().map(|p| NSString::from_str(part(p))).collect();
+            let list = NSArray::from_retained_slice(&list);
+            // SAFETY: A list of strings is what the preferences can hold.
+            unsafe { self.prefs.setObject_forKey(Some(&list), key) };
+        }
         self.prefs
             .setInteger_forKey(now.1 as isize, ns_string!("selectedTab"));
         self.saved_tabs.replace(now);
     }
 
-    fn add_tab(&self, directory: Option<PathBuf>) {
+    fn add_tab(&self, directory: Option<PathBuf>) -> Option<Rc<Session>> {
         let id = self.next_id.replace(self.next_id.get() + 1);
         let notify = |id, news| match news {
             News::Terminal(Event::Wakeup) => on_main(move |app| app.output(id)),
@@ -730,8 +1052,12 @@ impl App {
             Ok(session) => {
                 self.tabs.borrow_mut().push(Rc::new(session));
                 self.select_tab(self.tabs.borrow().len() - 1);
+                self.active()
             }
-            Err(e) => ui::inform(self.mtm, "The shell could not be started.", &e.to_string()),
+            Err(e) => {
+                ui::inform(self.mtm, "The shell could not be started.", &e.to_string());
+                None
+            }
         }
     }
 
@@ -754,6 +1080,8 @@ impl App {
             self.seen();
         }
         self.window.makeFirstResponder(Some(&self.view));
+        self.ask_line.update();
+        self.ask_line.selected();
         self.view.request_frame();
         self.update_labels();
     }
@@ -790,6 +1118,14 @@ impl App {
             return;
         };
         let removed = self.tabs.borrow_mut().remove(i);
+        self.ask_line.forget(id);
+        {
+            let mut closed = self.closed_tabs.borrow_mut();
+            closed.push((i, Place::of(&removed)));
+            if closed.len() > CLOSED {
+                closed.remove(0);
+            }
+        }
         if removed.activity.borrow().unseen {
             notices::withdraw(id);
             self.show_marks();
@@ -882,6 +1218,7 @@ impl App {
         for session in &tabs {
             let running = session.running();
             let change = session.activity.borrow_mut().watch(running, Instant::now());
+            session.watch_connection(matches!(change, Change::Over(_)));
             match change {
                 Change::None => {}
                 Change::Unsure => unsure = true,
@@ -910,15 +1247,24 @@ impl App {
             Signal::AsksForStatus => return session.write(signals::STATUS_ANSWER),
             Signal::Status(status) => {
                 let resting = matches!(status.state, State::Idle | State::Done | State::Error);
-                if resting && status.app.as_deref() == Some("claude-code") {
+                let assistant = self.settings.borrow().assistant;
+                let app = assistant.zip(status.app.as_deref());
+                if resting && app.is_some_and(|(assistant, app)| assistant.is_called(app)) {
                     self.limits.borrow_mut().touch();
                 }
                 session.activity.borrow_mut().report(status)
             }
-            Signal::Message { title, text } => Some(Call {
-                title: title.unwrap_or_else(|| shown(&session.label())),
-                text,
-            }),
+            Signal::Message { title, text } => {
+                // This is how Codex says that it is done.
+                let assistant = self.settings.borrow().assistant;
+                if assistant.is_some_and(|a| session.running().as_deref() == Some(a.program())) {
+                    self.limits.borrow_mut().touch();
+                }
+                Some(Call {
+                    title: title.unwrap_or_else(|| shown(&session.label())),
+                    text,
+                })
+            }
         };
         if let Some(call) = call {
             self.call_user(&session, call);
@@ -1024,15 +1370,20 @@ impl App {
     }
 
     fn update_labels(&self) {
-        let labels: Vec<String> = self.tabs.borrow().iter().map(|s| s.label()).collect();
-        if let Some(label) = labels.get(self.active.get()) {
-            self.window.setTitle(&NSString::from_str(label));
+        let tab = |s: &Rc<Session>| Tab {
+            id: s.id,
+            label: s.label(),
+            mark: s.activity.borrow().unseen,
+            ports: s.ports.borrow().clone(),
+        };
+        let tabs: Vec<Tab> = self.tabs.borrow().iter().map(tab).collect();
+        if let Some(tab) = tabs.get(self.active.get()) {
+            self.window.setTitle(&NSString::from_str(&tab.label));
         }
-        let unseen = |s: &Rc<Session>| s.activity.borrow().unseen;
-        let marks = self.tabs.borrow().iter().map(unseen).collect();
-        self.tab_bar.update(labels, marks, self.active.get());
+        self.tab_bar.update(tabs, self.active.get());
         self.save_tabs();
         self.watch_git();
+        self.watch_kube();
     }
 
     /// Notes a key press. `entered` says whether it has started a command.
@@ -1040,7 +1391,30 @@ impl App {
         self.typing.set(!entered);
         if entered {
             self.git.borrow_mut().touch();
+            if let Some(session) = self.active() {
+                session.entered();
+                self.ask_line.entered(&session);
+            }
         }
+    }
+
+    /// The cluster the next command of a tab would go to. On a server nobody knows which one it is,
+    /// and showing the one of this Mac would be worse than nothing.
+    pub fn kube_context(&self, session: &Session) -> Option<kube::Context> {
+        if !self.settings.borrow().kube || session.is_elsewhere() {
+            return None;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let directory = session.shell_directory().unwrap_or_default();
+        let setting = session.kubeconfig()?;
+        self.kube.borrow_mut().look(&setting, &home, &directory)
+    }
+
+    /// Keeps the cluster in the status bar up to date.
+    fn watch_kube(&self) {
+        let session = self.active().filter(|_| self.settings.borrow().status_bar);
+        let context = session.and_then(|s| self.kube_context(&s));
+        self.status_bar.set_kube(context);
     }
 
     /// Keeps the branch in the status bar up to date, as long as somebody can see it.
@@ -1073,47 +1447,140 @@ impl App {
         });
     }
 
-    /// Keeps the limits of Claude Code in the status bar up to date. Only called while somebody can
+    /// Keeps the limits of the assistant in the status bar up to date. Only called while somebody can
     /// see it.
     fn watch_limits(&self) {
-        let wanted = self.settings.borrow().limits;
+        let (assistant, wanted) = {
+            let s = self.settings.borrow();
+            (s.assistant, s.assistant.is_some() && s.limits)
+        };
         let known = match self.limits_answer.get() {
             limits::Answer::Known(limits) if wanted => limits,
             _ => Limits::default(),
         };
         let now = known.at(NSDate::now().timeIntervalSince1970());
-        self.status_bar.set_limits(now);
-        let mut watch = self.limits.borrow_mut();
+        self.status_bar
+            .set_limits(assistant.unwrap_or_default(), now);
         if now != known {
-            watch.touch();
+            self.limits.borrow_mut().touch();
         }
-        if !wanted || !watch.is_due(Instant::now()) {
+        if wanted {
+            self.ask_limits();
+        }
+    }
+
+    /// Asks the assistant for its limits, if it is time. The answer also tells whether it is there.
+    fn ask_limits(&self) {
+        let (assistant, chosen) = {
+            let s = self.settings.borrow();
+            (s.assistant, s.assistant_path().to_string())
+        };
+        let Some(assistant) = assistant else { return };
+        if !self.limits.borrow_mut().is_due(Instant::now()) {
             return;
         }
-        let chosen = self.settings.borrow().claude_path.clone();
         std::thread::spawn(move || {
             let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-            let answer = limits::ask(&chosen, &home);
-            on_main(move |app| app.limits_answered(&chosen, answer));
+            let answer = limits::ask(assistant, &chosen, &home);
+            on_main(move |app| app.limits_answered(assistant, &chosen, answer));
         });
     }
 
-    /// Asks there right away, so that the settings can tell whether it works.
-    pub fn set_claude_path(&self, path: &str) {
-        if self.settings.borrow().claude_path == path {
-            return;
+    /// Says so if nothing is left of a limit, and when it will be back.
+    pub fn used_up(&self) -> Option<String> {
+        let limits::Answer::Known(limits) = self.limits_answer.get() else {
+            return None;
+        };
+        let now = NSDate::now().timeIntervalSince1970();
+        let used = limits.at(now).used_up()?;
+        let mut text = format!("The {} is used up.", used.name().to_lowercase());
+        if let Some(at) = used.resets {
+            let clock = NSDateFormatter::new();
+            // A time alone would be wrong for another day.
+            let soon = at - now < 20.0 * 3600.0;
+            let parts = if soon {
+                ns_string!("jmm")
+            } else {
+                ns_string!("Mdjmm")
+            };
+            clock.setLocalizedDateFormatFromTemplate(parts);
+            let at = clock.stringFromDate(&NSDate::dateWithTimeIntervalSince1970(at));
+            text += &format!(" It is back {} {at}.", if soon { "at" } else { "on" });
         }
-        self.change(|s| s.claude_path = path.into());
-        self.limits.take();
-        self.limits_answer.take();
-        if let Some(w) = self.settings_window.get() {
-            w.explain_limits(self.limits_answer.get());
-        }
-        self.watch_limits();
+        Some(text)
     }
 
-    fn limits_answered(&self, chosen: &str, answer: limits::Answer) {
-        if self.settings.borrow().claude_path != chosen {
+    /// The assistant has answered a question from the line, which has cost something. In another
+    /// tab, or out of sight, the user has to hear about it.
+    pub fn answered(&self, id: u64) {
+        self.limits.borrow_mut().touch();
+        let assistant = self.settings.borrow().assistant.unwrap_or_default();
+        if let Some(session) = self.session(id) {
+            let call = Call {
+                title: shown(&session.label()),
+                text: format!("{} has answered", assistant.name()),
+            };
+            self.call_user(&session, call);
+        }
+    }
+
+    /// Looks again whether the assistant can be used, unless that is known already.
+    pub fn check_assistant(&self) {
+        if !matches!(self.limits_answer.get(), limits::Answer::Known(_)) {
+            self.limits.take();
+            self.ask_limits();
+        }
+    }
+
+    /// Asks there right away, so that the settings can tell whether it works.
+    pub fn set_assistant_path(&self, path: &str) {
+        if self.settings.borrow().assistant_path() != path {
+            self.change(|s| s.set_assistant_path(path));
+            self.ask_limits_again();
+        }
+    }
+
+    pub fn set_assistant(&self, assistant: Option<Assistant>) {
+        if self.settings.borrow().assistant != assistant {
+            self.change(|s| s.assistant = assistant);
+            self.ask_limits_again();
+        }
+    }
+
+    /// Puts the command that signs in at the prompt of a new tab.
+    pub fn sign_in(&self) {
+        let command = {
+            let s = self.settings.borrow();
+            s.assistant
+                .map(|a| a.command(s.assistant_path(), a.login()))
+        };
+        self.show();
+        if let Some((tab, command)) = self.add_tab(None).zip(command) {
+            tab.connection.borrow_mut().prepare(command);
+        }
+    }
+
+    /// Forgets the last answer, which was from somebody else.
+    fn ask_limits_again(&self) {
+        self.limits.take();
+        self.limits_answer.take();
+        self.show_limits();
+        self.ask_limits();
+    }
+
+    fn show_limits(&self) {
+        self.watch_limits();
+        if let Some(w) = self.settings_window.get() {
+            w.refresh(&self.settings.borrow(), self.limits_answer.get());
+        }
+    }
+
+    fn limits_answered(&self, assistant: Assistant, chosen: &str, answer: limits::Answer) {
+        let asked = {
+            let s = self.settings.borrow();
+            s.assistant == Some(assistant) && s.assistant_path() == chosen
+        };
+        if !asked {
             return;
         }
         self.limits.borrow_mut().answered();
@@ -1123,10 +1590,7 @@ impl App {
             return;
         }
         self.limits_answer.set(answer);
-        self.watch_limits();
-        if let Some(w) = self.settings_window.get() {
-            w.explain_limits(answer);
-        }
+        self.show_limits();
     }
 
     // Window events
@@ -1162,6 +1626,9 @@ impl App {
         if self.settings.borrow().status_bar {
             self.status_bar.push(self.sampler.borrow_mut().sample());
             self.watch_limits();
+        }
+        for session in &*self.tabs.borrow() {
+            session.ports.replace(ports::listening(session.shell()));
         }
         self.update_labels();
     }
@@ -1323,6 +1790,16 @@ define_class!(
             }
         }
 
+        #[unsafe(method(reopenTab:))]
+        fn reopen_tab(&self, _: Option<&AnyObject>) {
+            app().reopen_tab();
+        }
+
+        #[unsafe(method(renameTab:))]
+        fn rename_tab(&self, _: Option<&AnyObject>) {
+            app().tab_bar.edit(app().active.get());
+        }
+
         #[unsafe(method(nextTab:))]
         fn next_tab(&self, _: Option<&AnyObject>) {
             app().cycle_tab(1);
@@ -1345,7 +1822,24 @@ define_class!(
 
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _: Option<&AnyObject>) {
-            app().open_settings();
+            // The line says that this is where to go on.
+            let missing = app().ask_line.phase() == Some(Phase::Notice(Notice::NotFound));
+            app().open_settings(missing.then_some(Page::Ai));
+        }
+
+        #[unsafe(method(ask:))]
+        fn ask(&self, _: Option<&AnyObject>) {
+            let app = app();
+            if !app.is_shown() {
+                app.show();
+            }
+            app.window.makeKeyWindow();
+            app.ask_line.toggle();
+        }
+
+        #[unsafe(method(showNews:))]
+        fn show_news(&self, _: Option<&AnyObject>) {
+            app().show_news();
         }
 
         #[unsafe(method(openAbout:))]
@@ -1420,6 +1914,13 @@ fn menu_item(mtm: MainThreadMarker, title: &str, action: Sel, key: &str) -> Reta
     }
 }
 
+/// Leads to a new version. Without one, nobody gets to see it.
+fn news_item(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+    let item = menu_item(mtm, "", sel!(showNews:), "");
+    item.setHidden(true);
+    item
+}
+
 /// Filled as long as a tab waits for the user.
 fn draw_menu_icon(icon: &NSStatusItem, mtm: MainThreadMarker, waiting: bool) {
     let Some(button) = icon.button(mtm) else {
@@ -1448,6 +1949,7 @@ fn menu_icon(mtm: MainThreadMarker) -> Retained<NSStatusItem> {
     let menu = NSMenu::new(mtm);
     for item in [
         menu_item(mtm, "Show Crust", sel!(showTerminal:), ""),
+        news_item(mtm),
         NSMenuItem::separatorItem(mtm),
         menu_item(mtm, "Settings…", sel!(openSettings:), ","),
         NSMenuItem::separatorItem(mtm),
@@ -1461,8 +1963,16 @@ fn menu_icon(mtm: MainThreadMarker) -> Retained<NSStatusItem> {
     icon
 }
 
-fn build_menu(mtm: MainThreadMarker) {
+/// Returns the items for asking and for clearing the buffer.
+fn build_menu(mtm: MainThreadMarker) -> [Retained<NSMenuItem>; 2] {
     let item = |title: &str, action: Sel, key: &str| menu_item(mtm, title, action, key);
+    let with_shift = |title: &str, action: Sel, key: &str| {
+        let item = item(title, action, key);
+        item.setKeyEquivalentModifierMask(
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+        );
+        item
+    };
     let line = || NSMenuItem::separatorItem(mtm);
     let bar = NSMenu::new(mtm);
     let add = |title: &str, items: Vec<Retained<NSMenuItem>>| {
@@ -1483,6 +1993,7 @@ fn build_menu(mtm: MainThreadMarker) {
         "Crust",
         vec![
             item("About Crust", sel!(orderFrontStandardAboutPanel:), ""),
+            news_item(mtm),
             line(),
             item("Settings…", sel!(openSettings:), ","),
             line(),
@@ -1493,10 +2004,15 @@ fn build_menu(mtm: MainThreadMarker) {
             item("Quit Crust", sel!(terminate:), "q"),
         ],
     );
+    let ask = item("Ask…", sel!(ask:), "k");
+    let clear = item("Clear Buffer", sel!(clearBuffer:), "");
     add(
         "Shell",
         vec![
+            ask.clone(),
             item("New Tab", sel!(newTab:), "t"),
+            with_shift("Reopen Closed Tab", sel!(reopenTab:), "T"),
+            with_shift("Rename Tab", sel!(renameTab:), "R"),
             item("Close Tab", sel!(closeTab:), "w"),
         ],
     );
@@ -1507,7 +2023,7 @@ fn build_menu(mtm: MainThreadMarker) {
             item("Paste", sel!(paste:), "v"),
             item("Select All", sel!(selectAll:), "a"),
             line(),
-            item("Clear Buffer", sel!(clearBuffer:), "k"),
+            clear.clone(),
         ],
     );
     let full_screen = item("Enter Full Screen", sel!(toggleFullScreen:), "f");
@@ -1525,13 +2041,6 @@ fn build_menu(mtm: MainThreadMarker) {
         ],
     );
     // The function key characters AppKit uses for the arrow keys. Without Shift they jump by words.
-    let with_shift = |title: &str, action: Sel, key: &str| {
-        let item = item(title, action, key);
-        item.setKeyEquivalentModifierMask(
-            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-        );
-        item
-    };
     let mut items = vec![
         item("Minimize", sel!(performMiniaturize:), "m"),
         item("Zoom", sel!(performZoom:), ""),
@@ -1550,4 +2059,5 @@ fn build_menu(mtm: MainThreadMarker) {
     let ns_app = NSApplication::sharedApplication(mtm);
     ns_app.setMainMenu(Some(&bar));
     ns_app.setWindowsMenu(Some(&window_menu));
+    [ask, clear]
 }

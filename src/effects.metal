@@ -8,6 +8,7 @@ struct Stage {
     float2 origin;   // of the picture that is drawn
     float2 extent;   // of the picture that is drawn
     float2 size;     // of the window
+    float2 shift;    // from the upper left corner of the terminal to what is seen of it
     float top;       // height of the tab bar
     float bottom;    // height of the status bar
     float corner;    // radius of the window's corners
@@ -33,7 +34,7 @@ static float4 window_at(float2 p, constant Stage &s, Scene scene) {
     if (outside > 0.5) return 0;
     float4 c;
     if (p.y < s.top) c = scene.tabs.sample(smooth, p);
-    else if (p.y < s.size.y - s.bottom) c = scene.terminal.sample(smooth, p - float2(0, s.top));
+    else if (p.y < s.size.y - s.bottom) c = scene.terminal.sample(smooth, p - float2(0, s.top) + s.shift);
     else c = scene.status.sample(smooth, p - float2(0, s.size.y - s.bottom));
     return c * saturate(0.5 - outside);
 }

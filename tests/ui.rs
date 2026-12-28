@@ -1,6 +1,6 @@
 //! Starts the real app and operates it with keyboard and mouse events of its own making.
 //!
-//! It opens a window and takes the keyboard for about a minute, so it needs an unlocked screen and
+//! It opens a window and takes the keyboard for about two minutes, so it needs an unlocked screen and
 //! only runs on request:
 //!   CRUST_UI_TEST=<folder for screenshots> cargo test --test ui
 //! Settings go to a separate preferences domain and are removed at the end. The shell reads its
@@ -11,12 +11,15 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::TermMode;
 use crust::app::{app, try_app};
 use crust::config::Animation;
 use crust::hotkey::Hotkey;
+use crust::limits::Assistant;
 use crust::syntax::Kind;
+use crust::talk::{Notice, Phase};
+use crust::updates::Update;
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
@@ -28,8 +31,20 @@ use objc2_foundation::*;
 const T: u16 = 17;
 const W: u16 = 13;
 const RETURN: u16 = 36;
+const ESCAPE: u16 = 53;
+const C: u16 = 8;
+const K: u16 = 40;
+const N: u16 = 45;
 
 fn main() {
+    let mut arguments = std::env::args();
+    let name = PathBuf::from(arguments.next().unwrap_or_default());
+    // Without a path if it was found in PATH.
+    match name.file_name().and_then(|n| n.to_str()) {
+        Some("ssh") => return pretend_to_be_ssh(&arguments.next_back().unwrap()),
+        Some("kubectl") => return pretend_to_be_kubectl(arguments.collect()),
+        _ => {}
+    }
     let Some(folder) = std::env::var_os("CRUST_UI_TEST").map(PathBuf::from) else {
         println!("ui test skipped, set CRUST_UI_TEST to run it");
         return;
@@ -40,8 +55,25 @@ fn main() {
     // Stands in for Claude Code, so that the real one is left alone.
     let claude = zsh.join("claude");
     let report = r#"{"type":"assistant","usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":42,"resets_at":"2099-01-01T00:00:00Z"},{"kind":"weekly_all","percent":93,"resets_at":null}]}}}"#;
-    std::fs::write(&claude, format!("#!/bin/sh\necho '{report}'\n")).unwrap();
-    std::fs::set_permissions(&claude, PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(&claude, CLAUDE.replace("REPORT", report)).unwrap();
+    let codex = zsh.join("codex");
+    let report = r#"{"id":1,"result":{"rateLimits":{"primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":4070908800},"secondary":{"usedPercent":75,"windowDurationMins":10080,"resetsAt":null}}}}"#;
+    let answers = format!(
+        "#!/bin/sh\nread x; echo '{{\"id\":0,\"result\":{{}}}}'; read x; read x; echo '{report}'\n"
+    );
+    std::fs::write(&codex, answers).unwrap();
+    for program in [&claude, &codex] {
+        std::fs::set_permissions(program, PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    for name in ["ssh", "kubectl"] {
+        std::fs::copy(std::env::current_exe().unwrap(), zsh.join(name)).unwrap();
+    }
+    for (name, namespace) in [("staging", "shop"), ("eu-prod", "payments")] {
+        let config = format!(
+            "contexts:\n- context:\n    cluster: main\n    namespace: {namespace}\n  name: {name}\ncurrent-context: {name}\n"
+        );
+        std::fs::write(zsh.join(name), config).unwrap();
+    }
     // SAFETY: No other thread is running yet.
     unsafe {
         std::env::set_var("ZDOTDIR", &zsh);
@@ -57,9 +89,13 @@ fn main() {
         );
         let claude = NSString::from_str(&claude.to_string_lossy());
         defaults.setObject_forKey(Some(&claude), ns_string!("claudePath"));
+        let codex = NSString::from_str(&codex.to_string_lossy());
+        defaults.setObject_forKey(Some(&codex), ns_string!("codexPath"));
     };
+    defaults.setBool_forKey(false, ns_string!("checkUpdates"));
     defaults.setInteger_forKey(2, ns_string!("selectedTab"));
     catch_opening();
+    catch_menus();
     std::thread::spawn(move || {
         while !main_do(|| try_app().is_some()) {
             pause(10);
@@ -82,6 +118,84 @@ fn main() {
         std::process::exit(result.is_err() as i32);
     });
     crust::app::run();
+}
+
+/// Tells its limits, answers questions, goes on with a conversation, and notes what it was asked.
+const CLAUDE: &str = r#"#!/bin/sh
+case "$*" in
+*/usage*)
+    if [ -e "$ZDOTDIR/full" ]; then echo 'REPORT' | sed 's/42/100/'; else echo 'REPORT'; fi
+    exit;;
+"--resume "*) echo "going on with $2"; exec cat;;
+esac
+asked=$(cat)
+echo "$asked
+====" >> "$ZDOTDIR/asked"
+echo '{"type":"system","subtype":"init","session_id":"5f0c1e9a"}'
+piece() { sleep 0.3; echo '{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"'"$1"'"}}}'; }
+case "$asked" in
+*"I ran it."*)
+    text='**Version 2.14.0 needs `PAYMENT_URL`, and that is not set here.** Nothing is down, the old pods go on working. Either you add the variable, or you go back for now:\n```sh\nkubectl rollout undo deployment/web -n payments\n```';;
+*"fail please"*)
+    echo '{"type":"result","is_error":true,"result":"The server is having a bad day, for reasons that take more than one line to explain when the window is as small as this one, which is why they have to be wrapped."}'
+    exit;;
+*"which file"*)
+    text='The loop reads **passes** while you add to it. Collect the new ones first, in `bin/env:12`, see [the book](https://doc.rust-lang.org):\n\n```rust\nlet next: Vec<_> = passes.iter().collect();\npasses.extend(next);\n```';;
+*"two ways"*)
+    text='Put it aside or keep it:\n```sh\ngit stash\n```\n```sh\ngit log --oneline -20\n```';;
+*)
+    piece 'One of three pods '
+    piece 'does not start: '
+    text='One of three pods does not start: **web-x2k4p** ends right after it began, for the twelfth time. The other one goes on working. The reason is in the log of the last attempt.\n\n```sh\nkubectl logs --previous -n payments web-x2k4p\n```';;
+esac
+sleep 0.5
+printf '%s' '{"type":"result","is_error":false,"result":"'
+printf '%s' "$text"
+echo '"}'
+"#;
+
+/// Under the name of ssh, this program stands in for it: a server that can be lost.
+fn pretend_to_be_ssh(server: &str) {
+    println!("welcome to {server}");
+    for line in std::io::stdin().lines() {
+        match line.unwrap().as_str() {
+            "lose" => {
+                println!("Connection to {server} closed by remote host.");
+                break;
+            }
+            "exit" => break,
+            _ => {}
+        }
+    }
+    println!("Connection to {server} closed.");
+}
+
+/// The same for kubectl. It needs a moment for everything, like the real one.
+fn pretend_to_be_kubectl(arguments: Vec<String>) {
+    pause(700);
+    match arguments[0].as_str() {
+        "get" => {
+            println!("NAME          READY   STATUS             RESTARTS      AGE");
+            println!("web-7d9f8     1/1     Running            0             3d");
+            println!("web-x2k4p     0/1     CrashLoopBackOff   12 (3m ago)   3d");
+            if arguments.contains(&"-w".into()) {
+                pause(60_000);
+            }
+        }
+        "logs" => {
+            println!("18:59:07 web 2.14.0 is starting");
+            println!("18:59:07 config: PAYMENT_URL is not set");
+            println!("18:59:07 exit 1");
+        }
+        "port-forward" => {
+            let (port, _) = arguments[2].split_once(':').unwrap();
+            let _port = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+            println!("Forwarding from 127.0.0.1:{port} -> 80");
+            let _ = std::io::stdin().read_line(&mut String::new());
+            println!("error: lost connection to pod");
+        }
+        _ => {}
+    }
 }
 
 fn main_do<R: Send>(f: impl Send + FnOnce() -> R) -> R {
@@ -131,10 +245,9 @@ fn window(title_or_class: &str) -> Option<Retained<NSWindow>> {
 }
 
 fn find(window: &NSWindow, class_name: &str) -> Option<Retained<NSView>> {
-    let views = window.contentView()?.subviews();
-    views
-        .iter()
-        .find(|v| v.class().name().to_str() == Ok(class_name))
+    let views = all_views(&*window.contentView()?);
+    let mut views = views.into_iter();
+    views.find(|v| v.class().name().to_str() == Ok(class_name))
 }
 
 /// Everything inside of it.
@@ -152,6 +265,38 @@ fn all_views(view: &NSView) -> Vec<Retained<NSView>> {
 
 fn main_window() -> Retained<NSWindow> {
     window("CrustTerminalView").unwrap()
+}
+
+/// The only window with tabs in its title bar.
+fn settings() -> Option<Retained<NSWindow>> {
+    let windows = NSApplication::sharedApplication(mtm()).windows();
+    windows.iter().find(|w| w.toolbar().is_some())
+}
+
+/// The controls of the settings on all of their tabs.
+fn controls() -> Vec<Retained<NSView>> {
+    all_views(&settings().unwrap().contentView().unwrap())
+}
+
+fn control<T: objc2::DowncastTarget + AsRef<NSControl>>(action: Sel) -> Retained<T> {
+    let all = controls()
+        .into_iter()
+        .filter_map(|v| v.downcast::<T>().ok());
+    let mut all = all.filter(|c| c.as_ref().action() == Some(action));
+    all.next().unwrap()
+}
+
+fn choose_tab(name: &str) {
+    let items = settings().unwrap().toolbar().unwrap().items();
+    let item = items
+        .iter()
+        .find(|i| i.label().to_string() == name)
+        .unwrap();
+    let app = NSApplication::sharedApplication(mtm());
+    let target = item.target();
+    let sent =
+        unsafe { app.sendAction_to_from(item.action().unwrap(), target.as_deref(), Some(&item)) };
+    assert!(sent, "{name}");
 }
 
 fn part(class_name: &str) -> Retained<NSView> {
@@ -174,10 +319,16 @@ fn key(code: u16, chars: &str, mut flags: NSEventModifierFlags) {
         flags |= NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad;
     }
     let ns_app = NSApplication::sharedApplication(mtm());
-    let chars = NSString::from_str(chars);
+    // Command makes the letters small again. The menu compares both.
+    let typed = if flags.contains(NSEventModifierFlags::Command) {
+        chars.to_lowercase()
+    } else {
+        chars.into()
+    };
+    let (typed, chars) = (NSString::from_str(&typed), NSString::from_str(chars));
     let number = ns_app.keyWindow().map_or(0, |w| w.windowNumber());
     let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-        NSEventType::KeyDown, NSPoint::ZERO, flags, 0.0, number, None, &chars, &chars, false, code,
+        NSEventType::KeyDown, NSPoint::ZERO, flags, 0.0, number, None, &typed, &chars, false, code,
     );
     ns_app.sendEvent(&event.unwrap());
 }
@@ -212,6 +363,38 @@ fn run_line(line: &str) {
     });
 }
 
+/// The line that asks, and what the assistant was asked last.
+fn ask_line() -> Retained<NSView> {
+    part("CrustAskLine")
+}
+
+fn phase() -> Option<Phase> {
+    app().ask_line().phase()
+}
+
+fn asked() -> String {
+    let folder = std::env::var("ZDOTDIR").unwrap();
+    let all = std::fs::read_to_string(format!("{folder}/asked")).unwrap_or_default();
+    let mut questions = all.rsplit("\n====\n");
+    questions.nth(1).unwrap_or_default().into()
+}
+
+/// Types into the field that has the keyboard.
+fn type_question(text: &str) {
+    let first = main_window().firstResponder().unwrap();
+    let editor = first.downcast::<NSTextView>().unwrap();
+    let none = NSRange::new(NSNotFound as usize, 0);
+    unsafe { editor.insertText_replacementRange(&NSString::from_str(text), none) };
+}
+
+fn press(code: u16, chars: &str) {
+    main_do(|| key(code, chars, NSEventModifierFlags::empty()));
+}
+
+fn press_command(code: u16, chars: &str) {
+    main_do(|| command(code, chars));
+}
+
 /// What a click would have opened. The test keeps other apps out of it.
 static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -242,6 +425,31 @@ fn catch_opening() {
         method(sel!(openURL:)).set_implementation(std::mem::transmute::<One, Imp>(one));
         let place = sel!(openURLs:withApplicationAtURL:configuration:completionHandler:);
         method(place).set_implementation(std::mem::transmute::<*const (), Imp>(with_app as _));
+    }
+}
+
+/// The menu that was opened last, and which of its items to choose. A real one would wait for a
+/// real mouse.
+static MENU: Mutex<(Vec<String>, isize)> = Mutex::new((Vec::new(), 0));
+
+fn catch_menus() {
+    extern "C-unwind" fn pop_up(_: &AnyObject, _: Sel, menu: &NSMenu, _: &NSEvent, _: &NSView) {
+        let items = menu.itemArray();
+        let titles = items.iter().map(|i| i.title().to_string());
+        let choice = {
+            let mut last = MENU.lock().unwrap();
+            last.0 = titles.collect();
+            last.1
+        };
+        menu.performActionForItemAtIndex(choice);
+    }
+    let method = NSMenu::class().class_method(sel!(popUpContextMenu:withEvent:forView:));
+    // SAFETY: It has the signature of the method it replaces.
+    unsafe {
+        type PopUp = extern "C-unwind" fn(&AnyObject, Sel, &NSMenu, &NSEvent, &NSView);
+        method
+            .unwrap()
+            .set_implementation(std::mem::transmute::<PopUp, Imp>(pop_up));
     }
 }
 
@@ -342,6 +550,30 @@ fn click(class_name: &str, x: f64, y: f64) {
         NSEventType::LeftMouseDown, at, NSEventModifierFlags::empty(), 0.0, window.windowNumber(), None, 0, 1, 1.0,
     );
     let _: () = unsafe { msg_send![&view, mouseDown: &*event.unwrap()] };
+}
+
+/// Any other thing a mouse does to the tabs, halfway between top and bottom.
+fn mouse(kind: NSEventType, x: f64, clicks: isize) {
+    let (window, view) = (main_window(), part("CrustTabBar"));
+    let middle = view.bounds().size.height / 2.0;
+    let at = view.convertPoint_toView(NSPoint::new(x, middle), None);
+    let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        kind, at, NSEventModifierFlags::empty(), 0.0, window.windowNumber(), None, 0, clicks, 1.0,
+    );
+    let event = &*event.unwrap();
+    unsafe {
+        match kind {
+            NSEventType::LeftMouseDown => msg_send![&view, mouseDown: event],
+            NSEventType::LeftMouseDragged => msg_send![&view, mouseDragged: event],
+            _ => msg_send![&view, mouseUp: event],
+        }
+    }
+}
+
+/// The middle of a tab.
+fn middle(i: usize) -> f64 {
+    let room = part("CrustTabBar").bounds().size.width - 112.0;
+    80.0 + (i as f64 + 0.5) * room / tabs().1 as f64
 }
 
 fn save(view: &NSView, folder: &std::path::Path, name: &str) {
@@ -563,8 +795,516 @@ fn script(folder: &std::path::Path) {
     );
     main_do(|| app().change(|s| s.confirm_close = true));
 
+    println!("moving, naming and reopening tabs");
+    main_do(|| command(T, "t"));
+    main_do(|| command(T, "t"));
+    wait("three tabs", || tabs() == (2, 3));
+    run_line("cd /usr/lib; clear");
+    wait("the last one is somewhere else", || {
+        saved_tabs().last().is_some_and(|t| t == "/usr/lib")
+    });
+    main_do(|| {
+        mouse(NSEventType::LeftMouseDown, middle(2), 1);
+        mouse(NSEventType::LeftMouseDragged, middle(2) - 10.0, 1);
+        mouse(NSEventType::LeftMouseDragged, middle(0) + 60.0, 1);
+        save(&part("CrustTabBar"), folder, "dragging");
+        mouse(NSEventType::LeftMouseUp, middle(0) + 60.0, 1);
+    });
+    wait("a tab can be dragged to another place", || {
+        tabs() == (0, 3) && saved_tabs()[0] == "/usr/lib"
+    });
+    let edit = |text: &str| {
+        main_do(|| {
+            mouse(NSEventType::LeftMouseDown, middle(0), 2);
+            let editor = main_window().firstResponder().unwrap();
+            let editor = editor.downcast::<NSTextView>().expect("a field to type in");
+            let all = NSRange::new(NSNotFound as usize, 0);
+            let text = NSString::from_str(text);
+            let _: () = unsafe { msg_send![&editor, insertText: &*text, replacementRange: all] };
+            if text.to_string() == "deploy" {
+                save(&part("CrustTabBar"), folder, "naming");
+            }
+        });
+    };
+    edit("deploy");
+    main_do(|| key(RETURN, "\r", NSEventModifierFlags::empty()));
+    wait("a double click gives it a name", || {
+        main_window().title().to_string() == "deploy"
+    });
+    edit("nonsense");
+    main_do(|| key(53, "\u{1b}", NSEventModifierFlags::empty()));
+    pause(200);
+    run_line("cd /usr/bin; clear");
+    wait(
+        "the name stays, and the keyboard is back in the terminal",
+        || saved_tabs()[0] == "/usr/bin" && main_window().title().to_string() == "deploy",
+    );
+    main_do(|| command(W, "w"));
+    wait("closed", || tabs().1 == 2);
+    let both = NSEventModifierFlags::Command | NSEventModifierFlags::Shift;
+    main_do(|| key(T, "T", both));
+    wait("Command-Shift-T brings it back", || {
+        tabs() == (0, 3)
+            && saved_tabs()[0] == "/usr/bin"
+            && main_window().title().to_string() == "deploy"
+    });
+    edit("");
+    main_do(|| key(RETURN, "\r", NSEventModifierFlags::empty()));
+    wait("without a name it finds one itself", || {
+        main_window().title().to_string() == "/usr/bin"
+    });
+
+    println!("servers");
+    let welcomes = || screen().matches("welcome to web1").count();
+    run_line("clear; $ZDOTDIR/ssh web1");
+    wait("connected", || welcomes() == 1);
+    pause(400);
+    main_do(|| command(T, "t"));
+    wait("a new tab goes to the same server", || {
+        tabs() == (3, 4) && welcomes() == 1
+    });
+    pause(400);
+    run_line("lose");
+    wait("a lost connection is offered again", || {
+        screen().trim_end().ends_with("/ssh web1") && welcomes() == 1
+    });
+    main_do(|| key(RETURN, "\r", NSEventModifierFlags::empty()));
+    wait("Return is enough to be back", || welcomes() == 2);
+    pause(400);
+    run_line("exit");
+    wait("logged out", || {
+        screen().contains("Connection to web1 closed.\n")
+    });
+    pause(1800);
+    assert!(
+        main_do(|| screen().trim_end().ends_with('>')),
+        "nobody wants to go back after an exit"
+    );
+    for left in [3, 2, 1] {
+        main_do(|| app().change(|s| s.confirm_close = false));
+        main_do(|| command(W, "w"));
+        wait("closed", move || tabs().1 == left);
+    }
+    main_do(|| app().change(|s| s.confirm_close = true));
+    run_line("exit");
+    wait("logged out there, too", || {
+        app().active().unwrap().running().is_none()
+    });
+
+    println!("web servers");
+    let port = (18_000..19_000).find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok());
+    let port = port.unwrap();
+    run_line(&format!("nc -l 127.0.0.1 {port}"));
+    wait("a port shows up", move || {
+        app().active().unwrap().ports.borrow()[..] == [port]
+    });
+    main_do(|| save(&part("CrustTabBar"), folder, "port"));
+    main_do(|| {
+        let width = part("CrustTabBar").bounds().size.width;
+        click("CrustTabBar", width - 32.0 - 15.0, 14.0);
+    });
+    let opened = OPENED.lock().unwrap().last().cloned();
+    assert_eq!(opened, Some(format!("http://localhost:{port}")));
+    println!("  ok: a click on it opens {opened:?}");
+    main_do(|| key(8, "\u{3}", NSEventModifierFlags::Control));
+    wait("and goes away with the server", || {
+        app().active().unwrap().ports.borrow().is_empty()
+    });
+
+    println!("clusters");
+    // Wherever it is in the bar, or nothing.
+    let cluster = || {
+        let bar = part("CrustStatusBar");
+        let nothing: *mut std::ffi::c_void = std::ptr::null_mut();
+        let text = |x: f64| -> String {
+            let at = NSPoint::new(x, 10.0);
+            let text: Retained<NSString> = unsafe {
+                msg_send![&bar, view: &*bar, stringForToolTip: 0isize, point: at, userData: nothing]
+            };
+            text.to_string()
+        };
+        let width = bar.bounds().size.width as i32;
+        let texts = (0..width).step_by(10).map(|x| text(x.into()));
+        texts.into_iter().find(|t| t.starts_with("Kubernetes"))
+    };
+    let shows = move |context: &str| cluster().is_some_and(|t| t.contains(context));
+    run_line("clear; export KUBECONFIG=$ZDOTDIR/staging; $ZDOTDIR/kubectl get pods -n shop");
+    wait("the list is there", || {
+        screen().contains("CrashLoopBackOff")
+    });
+    wait("the tab shows where its commands would go", move || {
+        shows("Context: staging\nCluster: main\nNamespace: shop")
+    });
+    main_do(|| save(&part("CrustStatusBar"), folder, "cluster"));
+    let choose = |item: isize, pod: &'static str| {
+        main_do(move || {
+            MENU.lock().unwrap().1 = item;
+            command_click(pod);
+        });
+    };
+    choose(2, "web-x2k4p");
+    let menu = MENU.lock().unwrap().0.join(", ");
+    assert_eq!(menu, "web-x2k4p in shop, Follow Logs, Describe, Open Shell");
+    wait("a command for the pod is at the prompt", || {
+        screen()
+            .trim_end()
+            .ends_with("> kubectl describe pod -n shop web-x2k4p")
+    });
+    choose(1, "web-7d9f8");
+    wait("another one takes its place", || {
+        let logs = "> kubectl logs -f --tail=100 -n shop web-7d9f8";
+        screen().trim_end().ends_with(logs)
+    });
+    main_do(|| key(8, "\u{3}", NSEventModifierFlags::Control));
+    run_line("clear; $ZDOTDIR/kubectl get pods -w");
+    let runs_kubectl = || app().active().unwrap().running().as_deref() == Some("kubectl");
+    wait("a list that stays", move || {
+        runs_kubectl() && screen().contains("CrashLoopBackOff")
+    });
+    choose(3, "web-7d9f8");
+    wait(
+        "then it goes to a new tab, with the way to the cluster",
+        || {
+            let screen = screen();
+            tabs().1 == 2
+                && screen.contains("> KUBECONFIG=")
+                && screen
+                    .trim_end()
+                    .ends_with("/staging kubectl exec -it web-7d9f8 -- sh")
+        },
+    );
+    main_do(|| command(W, "w"));
+    wait("closed", || tabs().1 == 1);
+    main_do(|| key(8, "\u{3}", NSEventModifierFlags::Control));
+    run_line("clear; export KUBECONFIG=$ZDOTDIR/eu-prod; $ZDOTDIR/kubectl get pods");
+    wait("another cluster", move || shows("Context: eu-prod"));
+    main_do(|| save(&part("CrustStatusBar"), folder, "production"));
+    run_line("clear; KUBECONFIG=$ZDOTDIR/staging $ZDOTDIR/kubectl get pods");
+    wait("listed", || screen().contains("CrashLoopBackOff"));
+    pause(2300);
+    assert!(
+        main_do(move || shows("Context: eu-prod")),
+        "that was for one command"
+    );
+    main_do(|| app().change(|s| s.kube = false));
+    wait("it can be switched off", move || cluster().is_none());
+    main_do(|| app().change(|s| s.kube = true));
+    wait("and on again", move || shows("Context: eu-prod"));
+
+    let forward = format!("kubectl port-forward svc/web {port}:80");
+    run_line(&format!("clear; $ZDOTDIR/{forward}"));
+    wait("forwarding", || screen().contains("Forwarding from"));
+    wait("the tab shows the port", move || {
+        *app().active().unwrap().ports.borrow() == [port]
+    });
+    main_do(|| key(RETURN, "\r", NSEventModifierFlags::empty()));
+    let offered = forward.clone();
+    wait("a broken port-forward is offered again", move || {
+        let screen = screen();
+        screen.contains("lost connection to pod\n") && screen.trim_end().ends_with(&offered)
+    });
+    main_do(|| key(RETURN, "\r", NSEventModifierFlags::empty()));
+    wait("Return starts it", || {
+        screen().matches("Forwarding from").count() == 2
+    });
+    pause(400);
+    main_do(|| key(8, "\u{3}", NSEventModifierFlags::Control));
+    let ends_with_prompt = || screen().trim_end().ends_with('>');
+    wait("ended", ends_with_prompt);
+    pause(1800);
+    assert!(
+        main_do(ends_with_prompt),
+        "nobody wants it back after Control-C"
+    );
+    run_line(&format!("clear; $ZDOTDIR/{forward} | cat"));
+    wait("forwarding, with something behind it", runs_kubectl);
+    pause(1100);
+    main_do(|| key(RETURN, "\r", NSEventModifierFlags::empty()));
+    wait("lost", || screen().contains("lost connection to pod"));
+    pause(1800);
+    assert!(main_do(ends_with_prompt), "half a command is not offered");
+
+    println!("asking");
+    let has_field = || {
+        let first = main_window().firstResponder();
+        first.is_some_and(|f| f.downcast_ref::<NSTextView>().is_some())
+    };
+    let picture = |name: &str| {
+        pause(150);
+        main_do(|| save(&ask_line(), folder, name));
+    };
+    run_line("clear; export KUBECONFIG=$ZDOTDIR/eu-prod; PATH=$ZDOTDIR:$PATH");
+    pause(300);
+    run_line("clear");
+    run_line("kubectl get pods -n payments");
+    wait("a pod that does not start", || {
+        screen().contains("CrashLoopBackOff") && screen().trim_end().ends_with('>')
+    });
+    let rows = main_do(|| app().view().grid_size().rows);
+    main_do(|| command(K, "k"));
+    wait("Command-K opens a line below the terminal", || {
+        phase() == Some(Phase::Asking) && has_field() && !ask_line().isHidden()
+    });
+    assert_eq!(main_do(|| app().view().grid_size().rows), rows);
+    picture("ask-1");
+    press(RETURN, "\r");
+    wait("Return alone asks what is going on", || {
+        phase() == Some(Phase::Busy)
+    });
+    picture("ask-2");
+    pause(500);
+    picture("ask-3");
+    wait("and there is an answer", || {
+        phase() == Some(Phase::Answered)
+    });
+    let question = asked();
+    for part in [
+        "Kubernetes context eu-prod · payments",
+        "> kubectl get pods -n payments\nNAME",
+        "CrashLoopBackOff",
+        "Question: What is going on here?",
+        "Claude Code itself",
+    ] {
+        assert!(question.contains(part), "{part} in {question}");
+    }
+    picture("ask-4");
+    press(RETURN, "\r");
+    let logs = "> kubectl logs --previous -n payments web-x2k4p";
+    wait("Return puts the command at the prompt", || {
+        phase() == Some(Phase::AtPrompt) && screen().ends_with(logs)
+    });
+    picture("ask-5");
+    press(RETURN, "\r");
+    wait("once more runs it and closes the line", || {
+        phase().is_none() && ask_line().isHidden() && screen().contains("PAYMENT_URL is not set")
+    });
+    pause(1500);
+    assert_eq!(asked(), question, "nothing goes back by itself");
+    main_do(|| command(K, "k"));
+    wait("Command-K goes on with the conversation", || {
+        phase() == Some(Phase::Asking) && has_field()
+    });
+    picture("ask-6");
+    assert_eq!(asked(), question);
+    press(RETURN, "\r");
+    wait("and only now the output is sent", || {
+        phase() == Some(Phase::Answered) && asked().contains("PAYMENT_URL is not set")
+    });
+    assert!(asked().contains("Question: I ran it."));
+    // The rules belong to the first question of a conversation.
+    assert!(!asked().contains("CrashLoopBackOff") && !asked().contains("Claude Code itself"));
+    picture("ask-7");
+    press(RETURN, "\r");
+    wait("a command that changes something", || {
+        screen().ends_with("> kubectl rollout undo deployment/web -n payments")
+    });
+    picture("ask-8");
+    press(ESCAPE, "\u{1b}");
+    wait("Escape closes the line and leaves the command", || {
+        phase().is_none() && ask_line().isHidden() && screen().ends_with("-n payments")
+    });
+    assert_eq!(main_do(|| app().view().grid_size().rows), rows);
+    main_do(|| key(32, "\u{15}", NSEventModifierFlags::Control));
+
+    run_line("clear; cd /usr; echo API_TOKEN=tok_example_51c09e");
+    wait("a secret on the screen, and nothing from before", || {
+        screen().starts_with("API_TOKEN")
+    });
+    main_do(|| command(K, "k"));
+    wait("the conversation is still there", || {
+        phase() == Some(Phase::Asking) && ask_line().frame().size.height > 150.0
+    });
+    main_do(|| type_question("which"));
+    press_command(N, "n");
+    wait("Command-N begins a new one and keeps the question", || {
+        let first = main_window().firstResponder();
+        let editor = first.and_then(|f| f.downcast::<NSTextView>().ok());
+        phase() == Some(Phase::Asking)
+            && ask_line().frame().size.height < 100.0
+            && editor.is_some_and(|e| e.string().to_string() == "which")
+    });
+    main_do(|| type_question(" file?"));
+    picture("ask-8b");
+    main_do(|| {
+        let view = ask_line();
+        // The first of the labels at the lower left.
+        let y = view.bounds().size.height - 25.0;
+        click("CrustAskLine", 60.0, y);
+    });
+    wait("a click shows what would be sent", || {
+        phase() == Some(Phase::Preview)
+    });
+    picture("ask-9");
+    press(ESCAPE, "\u{1b}");
+    wait("Escape leads back to the question", || {
+        phase() == Some(Phase::Asking) && has_field()
+    });
+    press(RETURN, "\r");
+    wait("an answer with code", || phase() == Some(Phase::Answered));
+    assert!(asked().contains("API_TOKEN=██████") && !asked().contains("51c09e"));
+    assert!(asked().contains("Folder /usr, ") && asked().contains("Question: which file?"));
+    assert!(asked().contains("Claude Code itself"), "a new conversation");
+    picture("ask-10");
+    main_do(|| command(C, "c"));
+    let copied = || {
+        let board = NSPasteboard::generalPasteboard();
+        board.stringForType(unsafe { NSPasteboardTypeString })
+    };
+    wait("Command-C copies it", move || {
+        copied().is_some_and(|t| t.to_string().starts_with("let next") && t.length() == 64)
+    });
+    press_command(RETURN, "\r");
+    wait("Command-Return goes on in Claude Code itself", || {
+        tabs().1 == 2 && screen().contains("going on with 5f0c1e9a")
+    });
+    main_do(|| key(8, "\u{3}", NSEventModifierFlags::Control));
+    pause(300);
+    main_do(|| command(W, "w"));
+    wait("the first tab is free again", || {
+        tabs().1 == 1 && phase().is_none()
+    });
+
+    main_do(|| command(K, "k"));
+    main_do(|| type_question("two ways?"));
+    press(RETURN, "\r");
+    wait("two commands", || phase() == Some(Phase::Answered));
+    press(125, "\u{f701}");
+    picture("ask-11");
+    press(16, "y");
+    wait("typing on asks the next question", || {
+        phase() == Some(Phase::Asking) && has_field()
+    });
+    main_do(|| type_question(" fail please"));
+    picture("ask-12");
+    press(RETURN, "\r");
+    wait("a reason instead of an answer", || {
+        phase() == Some(Phase::Failed)
+    });
+    assert!(asked().contains("Question: y fail please"));
+    picture("ask-13");
+    press(ESCAPE, "\u{1b}");
+    wait("closed", || phase().is_none());
+
+    run_line("clear; python3 -c 'import getpass; getpass.getpass()'");
+    wait("a program asks for a password", || {
+        screen().contains("Password:")
+    });
+    main_do(|| command(K, "k"));
+    wait("then nothing is read", || {
+        phase() == Some(Phase::Notice(Notice::Password))
+    });
+    picture("ask-14");
+    run_line("geheim");
+    wait("until it is over", || phase().is_none());
+
+    let full = format!("{}/full", std::env::var("ZDOTDIR").unwrap());
+    std::fs::write(&full, "").unwrap();
+    let path = main_do(|| app().settings().assistant_path().to_string());
+    main_do(|| app().set_assistant_path("/no/such/program"));
+    main_do(|| command(K, "k"));
+    wait("nobody to ask", || {
+        phase() == Some(Phase::Notice(Notice::NotFound))
+    });
+    picture("ask-15");
+    press(ESCAPE, "\u{1b}");
+    main_do(|| app().set_assistant_path(&path));
+    wait("nothing left of the limit", || app().used_up().is_some());
+    main_do(|| command(K, "k"));
+    wait("so nothing is asked", || {
+        phase() == Some(Phase::Notice(Notice::UsedUp))
+    });
+    picture("ask-16");
+    press(RETURN, "\r");
+    wait("unless the user wants to", || {
+        phase() == Some(Phase::Asking)
+    });
+    main_do(|| command(K, "k"));
+    wait("Command-K closes an empty line", || phase().is_none());
+    std::fs::remove_file(full).unwrap();
+    main_do(|| app().set_assistant_path("/no/such/program"));
+    main_do(|| app().set_assistant_path(&path));
+    wait("the limits are back", || app().used_up().is_none());
+
+    run_line("clear; echo to'p'; seq 200; echo en'd'");
+    wait("a full screen", || {
+        let text = screen();
+        text.contains("end") && text.trim_end().ends_with('>')
+    });
+    let before = main_do(screen);
+    main_do(|| command(K, "k"));
+    // The lowest line of the terminal, above the line that asks and not behind it.
+    wait("the last line stays in view", || {
+        let (view, line) = (part("CrustTerminalView"), ask_line());
+        let edge = |v: &NSView, y: f64| v.convertPoint_toView(NSPoint::new(0.0, y), None).y;
+        let (low, high) = (edge(&view, view.bounds().size.height), edge(&view, 0.0));
+        (low.min(high) - edge(&line, 0.0)).abs() < 0.5
+    });
+    main_do(|| app().active().unwrap().scroll(Scroll::Top));
+    main_do(|| app().view().request_frame());
+    wait("and the first line can be reached", || {
+        let (view, frame) = (part("CrustTerminalView"), main_window());
+        let top = |v: &NSView| v.convertRect_toView(v.bounds(), None).max().y;
+        screen().contains("top") && (top(&view) + 32.0 - frame.frame().size.height).abs() < 0.5
+    });
+    main_do(|| app().active().unwrap().scroll(Scroll::Bottom));
+    press(ESCAPE, "\u{1b}");
+    wait("closing it changes nothing", || screen() == before);
+
+    run_line("clear; echo some'thing'");
+    wait("something to clear", || screen().contains("something"));
+    main_do(|| {
+        let flags = NSEventModifierFlags::Command | NSEventModifierFlags::Shift;
+        key(K, "K", flags);
+    });
+    wait("Command-Shift-K clears the buffer", || {
+        !screen().contains("something")
+    });
+    main_do(|| app().change(|s| s.ask = false));
+    run_line("echo some'thing'");
+    wait("something again", || screen().contains("something"));
+    main_do(|| command(K, "k"));
+    wait("without anybody to ask Command-K does it", || {
+        !screen().contains("something") && phase().is_none()
+    });
+    main_do(|| app().change(|s| s.ask = true));
+
+    println!("a new version");
+    main_do(|| {
+        app().change(|s| s.check_updates = true);
+        app().set_update(Some(Update {
+            version: "9.9.9".into(),
+            news: "## 9.9.9 (2099-01-01)\n\n### New\n\n- `vi` can **fly**, and this sentence is long enough to need a second line.\n- See [the page](https://example.org).\n\n## 9.9.8\n\nNothing much.\n".into(),
+        }));
+        save(&part("CrustTabBar"), folder, "arrow");
+    });
+    main_do(|| {
+        let width = part("CrustTabBar").bounds().size.width;
+        click("CrustTabBar", width - 32.0 - 13.0, 14.0);
+    });
+    wait("the arrow shows what is new", || {
+        window("What’s New").is_some_and(|w| w.isKeyWindow())
+    });
+    pause(300);
+    main_do(|| {
+        let page = window("What’s New").unwrap().contentView().unwrap();
+        save(&page, folder, "news");
+    });
+    main_do(|| window("What’s New").unwrap().performClose(None));
+    wait("the menu still leads there", || {
+        let menu = NSApplication::sharedApplication(mtm()).mainMenu().unwrap();
+        let menu = menu.itemAtIndex(0).unwrap().submenu().unwrap();
+        let item = menu.itemWithTitle(ns_string!("Crust 9.9.9 Is Here…"));
+        item.is_some_and(|i| !i.isHidden())
+    });
+    main_do(|| {
+        app().set_update(None);
+        app().change(|s| s.check_updates = false);
+        main_window().makeKeyAndOrderFront(None);
+    });
+
     println!("clipboard and selection");
-    main_do(|| crust::view::set_pasteboard("echo eins\necho zwei"));
+    // What comes out is not on the clipboard yet.
+    main_do(|| crust::view::set_pasteboard("echo 'grö'ße 42\necho zwei"));
     main_do(|| command(9, "v"));
     wait("pasted lines wait for Return", || {
         screen().contains("echo zwei") && !screen().lines().any(|l| l == "zwei")
@@ -625,14 +1365,28 @@ fn script(folder: &std::path::Path) {
     });
     main_do(|| app().change(|s| s.limits = true));
     wait("and on again", || limits().contains("42%"));
+    main_do(|| app().set_assistant(Some(Assistant::Codex)));
+    wait("Codex can be asked instead", || {
+        limits().starts_with("Codex\n5-hour limit: 12% used, resets ")
+            && limits().ends_with("Weekly limit: 75% used")
+    });
+    main_do(|| save(&part("CrustStatusBar"), folder, "codex"));
+    main_do(|| app().set_assistant(Some(Assistant::Claude)));
+    wait("and Claude Code again", || {
+        limits().starts_with("Claude Code\n") && limits().contains("42%")
+    });
     main_do(|| save(&part("CrustTabBar"), folder, "title"));
     main_do(|| command(43, ","));
     wait("Command-Comma opens the settings", || {
-        window("Settings").is_some_and(|w| w.isVisible())
+        settings().is_some_and(|w| w.isVisible())
     });
+    main_do(|| choose_tab("Window"));
     main_do(|| {
-        let w = window("Settings").unwrap();
-        let recorder = find(&w, "CrustHotkeyRecorder").unwrap();
+        let w = settings().unwrap();
+        let mut views = controls().into_iter();
+        let recorder = views.find(|v| v.class().name() == c"CrustHotkeyRecorder");
+        let recorder = recorder.unwrap();
+        assert!(!recorder.isHiddenOrHasHiddenAncestor());
         w.makeKeyWindow();
         let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
             NSEventType::LeftMouseDown, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0, w.windowNumber(), None, 0, 1, 1.0,
@@ -654,16 +1408,7 @@ fn script(folder: &std::path::Path) {
     });
     assert_eq!(main_do(tabs).1, 1, "recording must not trigger the menu");
     let path = |text: Option<&str>| {
-        let views = window("Settings")
-            .unwrap()
-            .contentView()
-            .unwrap()
-            .subviews();
-        let mut fields = views
-            .iter()
-            .filter_map(|v| v.downcast::<NSTextField>().ok());
-        let field = fields.find(|f| f.action() == Some(sel!(claudePathChanged:)));
-        let field = field.unwrap();
+        let field: Retained<NSTextField> = control(sel!(assistantPathChanged:));
         if let Some(text) = text {
             field.setStringValue(&NSString::from_str(text));
             unsafe { field.sendAction_to(field.action(), field.target().as_deref()) };
@@ -671,36 +1416,41 @@ fn script(folder: &std::path::Path) {
         field.stringValue().to_string()
     };
     let says = |text: &str| {
-        let views = window("Settings")
-            .unwrap()
-            .contentView()
-            .unwrap()
-            .subviews();
-        let mut fields = views
-            .iter()
+        let mut fields = controls()
+            .into_iter()
             .filter_map(|v| v.downcast::<NSTextField>().ok());
-        fields.any(|f| f.stringValue().to_string().starts_with(text))
+        fields.any(|f| f.stringValue().to_string().ends_with(text))
     };
+    let usable = || control::<NSButton>(sel!(askChanged:)).isEnabled();
+    main_do(|| choose_tab("AI"));
     let fake = main_do(|| path(None));
     assert!(fake.ends_with("/claude"), "{fake}");
     main_do(|| path(Some(" /no/such/program ")));
     wait("a wrong path to Claude Code is noticed", || {
-        says("No program at this path") && !limits().contains("limit:")
+        says("Scripts need chmod +x.") && !limits().contains("limit:") && !usable()
     });
     main_do(|| path(Some(&fake)));
     wait("the right one is asked immediately", || {
-        says("5 hours and 7 days") && limits().contains("42%")
+        says("signed in to your Claude plan") && limits().contains("42%") && usable()
     });
-    main_do(|| {
-        let views = window("Settings")
-            .unwrap()
-            .contentView()
-            .unwrap()
-            .subviews();
-        let mut buttons = views.iter().filter_map(|v| v.downcast::<NSButton>().ok());
-        let help = buttons.find(|b| b.action() == Some(sel!(explainClaudePath:)));
-        unsafe { help.unwrap().performClick(None) };
+    let choose = |name: &str| {
+        let menu: Retained<NSPopUpButton> = control(sel!(assistantChanged:));
+        menu.selectItemWithTitle(&NSString::from_str(name));
+        unsafe { menu.sendAction_to(menu.action(), menu.target().as_deref()) };
+    };
+    main_do(|| choose("None"));
+    wait("there can be no AI at all", || {
+        let field: Retained<NSTextField> = control(sel!(assistantPathChanged:));
+        app().settings().assistant.is_none()
+            && field.isHidden()
+            && !usable()
+            && !limits().contains("limit:")
     });
+    main_do(|| choose("Claude Code"));
+    wait("and one again, with its path", || {
+        says("signed in to your Claude plan") && path(None) == fake
+    });
+    main_do(|| unsafe { control::<NSButton>(sel!(explainAssistantPath:)).performClick(None) });
     let help = || {
         let windows = NSApplication::sharedApplication(mtm()).windows();
         let texts = |w: &NSWindow| {
@@ -708,7 +1458,7 @@ fn script(folder: &std::path::Path) {
             let mut fields = views
                 .into_iter()
                 .filter_map(|v| v.downcast::<NSTextField>().ok());
-            fields.any(|f| f.stringValue().to_string().contains("ssh -o BatchMode"))
+            fields.any(|f| f.stringValue().to_string().contains("-o BatchMode"))
         };
         windows.iter().find(|w| w.isVisible() && texts(w))
     };
@@ -716,22 +1466,21 @@ fn script(folder: &std::path::Path) {
     pause(400);
     main_do(|| save(&help().unwrap().contentView().unwrap(), folder, "help"));
     main_do(|| help().unwrap().close());
-    main_do(|| window("Settings").unwrap().makeKeyWindow());
+    main_do(|| settings().unwrap().makeKeyWindow());
     main_do(|| app().change(|s| (s.opacity, s.blur) = (0.5, 33.0)));
+    for name in ["General", "Window", "Appearance", "AI"] {
+        main_do(|| choose_tab(name));
+        pause(300);
+        main_do(|| {
+            let w = settings().unwrap();
+            assert_eq!(w.title().to_string(), name);
+            // With the row of tabs above it.
+            let whole = unsafe { w.contentView().unwrap().superview() }.unwrap();
+            save(&whole, folder, &format!("settings-{}", name.to_lowercase()));
+        });
+    }
     main_do(|| {
-        save(
-            &window("Settings").unwrap().contentView().unwrap(),
-            folder,
-            "settings",
-        )
-    });
-    main_do(|| {
-        let root = window("Settings").unwrap().contentView().unwrap();
-        let sliders = root.subviews();
-        let slider = |action| {
-            let mut all = sliders.iter().filter_map(|v| v.downcast::<NSSlider>().ok());
-            all.find(|s| s.action() == Some(action)).unwrap()
-        };
+        let slider = control::<NSSlider>;
         let opacity = slider(sel!(opacityChanged:)).doubleValue();
         assert_eq!(opacity, 0.5, "slider follows the setting");
         let duration = slider(sel!(durationChanged:));
@@ -749,7 +1498,7 @@ fn script(folder: &std::path::Path) {
     });
     main_do(|| command(W, "w"));
     wait("Command-W closes only the settings", || {
-        !window("Settings").is_some_and(|w| w.isVisible()) && tabs().1 == 1
+        !settings().is_some_and(|w| w.isVisible()) && tabs().1 == 1
     });
 
     println!("effects");
@@ -868,7 +1617,7 @@ fn script(folder: &std::path::Path) {
     assert!(main_do(|| app().menu_icon().is_none()));
     main_do(|| command(43, ","));
     wait("settings open again", || {
-        window("Settings").is_some_and(|w| w.isKeyWindow())
+        settings().is_some_and(|w| w.isKeyWindow())
     });
     main_do(|| app().set_dock_icon(false));
     pause(500);
@@ -877,20 +1626,20 @@ fn script(folder: &std::path::Path) {
         || {
             !in_dock()
                 && NSApplication::sharedApplication(mtm()).isActive()
-                && window("Settings").is_some_and(|w| w.isKeyWindow())
+                && settings().is_some_and(|w| w.isKeyWindow())
                 && main_window().isVisible()
         },
     );
     main_do(|| command(W, "w"));
     wait("shortcuts work without the menu bar", || {
-        !window("Settings").is_some_and(|w| w.isVisible()) && main_window().isKeyWindow()
+        !settings().is_some_and(|w| w.isVisible()) && main_window().isKeyWindow()
     });
     main_do(press_hotkey);
     wait("hidden", || !main_window().isVisible());
     pause(500);
     main_do(|| choose_from_menu_icon("Settings…"));
     wait("the icon in the menu bar opens the settings alone", || {
-        window("Settings").is_some_and(|w| w.isKeyWindow()) && !main_window().isVisible()
+        settings().is_some_and(|w| w.isKeyWindow()) && !main_window().isVisible()
     });
     pause(500);
     assert!(!main_do(|| main_window().isVisible()));

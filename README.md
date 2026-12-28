@@ -1,11 +1,13 @@
 <p align="center">
-  <img src="doc/readme/hero.png" alt="Crust: a small Mac terminal, one key away. A translucent window with three tabs, a git log and a status bar." width="100%">
+  <img src="doc/readme/hero.png" alt="Crust: a small Mac terminal you can ask why. A program has crashed in a translucent window, and below it Claude Code explains why and shows the line to change." width="100%">
 </p>
 
 <p align="center">
   <a href="https://github.com/orangecoding/crust/releases/latest">Download</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#ask-the-terminal">Ask</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="#install">Install</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="#when-a-tab-needs-you">Notifications</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#tabs">Tabs</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="#claude-code">Claude Code</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="#keys">Keys</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="#build-it-yourself">Build</a>
@@ -18,9 +20,35 @@
 
 Crust is a small terminal for macOS, written in Rust and drawn with Metal. I wanted the few iTerm2 features I actually use, in something that gets by with less than 30 MB of memory.
 
-One key shows the window from anywhere and hides it again. Below your tabs sits a status bar with the load of the machine and the state of the git repository you are in. If a long build is done or Claude Code waits for an answer while you are in another app, Crust tells you.
+One key shows the window from anywhere and hides it again. Another one asks Claude Code or Codex about what is on the screen, and the answer comes with a command you can run. Below your tabs sits a status bar with the load of the machine and the state of the git repository you are in. If a long build is done or Claude Code waits for an answer while you are in another app, Crust tells you.
 
 Split panes, search, profiles and tmux integration are missing on purpose. If you need those, stay with iTerm2, it is very good at them.
+
+## Ask the terminal
+
+<p align="center">
+  <img src="doc/readme/ask.gif" alt="Cmd+K opens a line below a list of pods. Return asks what is going on, the answer suggests a command, Return puts it at the prompt, Return runs it, and Cmd+K asks about its output, which leads to the cause" width="100%">
+</p>
+
+Something went wrong and you would like to know why. Press Cmd+K, then Return. That is all, you don't have to copy anything or explain where you are. The question is "What is going on here?" unless you type a better one, and Crust sends along what the last command printed. If you have selected something, it is about that.
+
+The answer appears below the terminal. If there is a command in it, a label says whether it only reads or changes something. Crust decides that by a fixed list and doesn't ask the AI for its opinion. Return puts the command at the prompt, and there it waits. Nothing ever runs by itself: you press Return once more, or change the command first, or leave it. What comes out stays in the terminal. The AI doesn't get to see it unless you ask again.
+
+For that, press Cmd+K once more. The conversation is still there, and Return alone asks what the output tells you. Often that is the answer that counts. Every tab has its own conversation. It stays when you close the line with Esc, and Cmd+N clears it and begins a new one.
+
+When it gets bigger than that, Cmd+Return opens the same conversation in Claude Code itself, with all of its tools. Until then it has none. It cannot open files or run anything, it knows what Crust has sent and no more.
+
+There is no account to set up and no key to enter. Crust uses the Claude Code or the Codex that is already on your Mac and signed in. The questions count toward your limits there, like any other.
+
+### What is sent
+
+- Your question and the output of the last command. Without one it is the screen, and of a long output the beginning and the end.
+- The folder, the git branch and the Kubernetes context.
+- On a server or in a pod, its name instead.
+
+Nothing leaves your Mac before you ask. Crust blacks out passwords, tokens and private keys first. It knows them by their names and by their form, and in doubt it takes out too much. Still, no program recognizes every secret. The small labels below the question show what belongs to it: click one to read the whole text and to leave out parts of it. If you want to see it every time, there is a switch for that in the settings under AI. And while a program asks for a password, Crust doesn't even look.
+
+In the same place you choose between Claude Code, Codex and none at all. Without one, Cmd+K clears the buffer.
 
 ## Install
 
@@ -34,7 +62,7 @@ You need a Mac with Apple silicon and macOS 14 or later.
 xattr -d com.apple.quarantine /Applications/Crust.app
 ```
 
-There is no hotkey yet. Open the settings with Cmd+Comma, click the field at the top and press the one you want.
+There is no hotkey yet. Open the settings with Cmd+Comma, click the field at the top of "Window" and press the one you want.
 
 ## First start
 
@@ -44,22 +72,29 @@ Crust looks for your existing setup and takes over colors, font and transparency
 
 Any key together with Cmd, Ctrl or Option works. The F keys and the key left of 1 (`^` on a German keyboard) also work alone, but then no other app gets to see that key while Crust is running. It does not need the accessibility permission.
 
-How the window comes and goes is up to you. It can do so without any animation, with a short fade, or like this:
-
-<table>
-  <tr>
-    <td width="50%"><img src="doc/readme/black-hole.gif" alt="A black hole bends the window and swallows it, then gives it back" width="100%"></td>
-    <td width="50%"><img src="doc/readme/explosion.gif" alt="The window bursts into its pixels, then puts itself together again" width="100%"></td>
-  </tr>
-  <tr>
-    <td align="center">Black hole</td>
-    <td align="center">Explosion</td>
-  </tr>
-</table>
-
-Both take 0.9 seconds, which is faster than in these pictures, and a slider in the settings changes that. The picture of the black hole is computed by following light rays around it, so the bent disk, the bright ring and the brighter left side are not painted. The keyboard goes back to the other app right away, not when the show is over. If "Reduce motion" is on in macOS, both become a fade.
+How the window comes and goes is up to you. It can do so without any animation, with a short fade, or with a bit of a show: a black hole bends the window and swallows it, or it bursts into its pixels and puts itself together again. Both take 0.9 seconds, and a slider in the settings changes that. The picture of the black hole is computed by following light rays around it, so the bent disk, the bright ring and the brighter left side are not painted. The keyboard goes back to the other app right away, not when the show is over. If "Reduce motion" is on in macOS, both become a fade.
 
 If you only ever use the hotkey, you can switch off the Dock icon in the settings. macOS then takes away the menus and the entry in Cmd+Tab too, so Crust puts an icon at the right of the menu bar instead. It brings back the window and leads to the settings and to the version number. All the keys below still work.
+
+## Tabs
+
+Drag a tab to put it somewhere else, and double click it to give it a name. The name stays until you clear it. If you close a tab too early, Cmd+Shift+T brings it back with its name, its folder and its place. The programs in it are gone, though.
+
+With several tabs there is hardly any free space left in their row. To move the window, drag a tab up or down, or take the status bar.
+
+### Servers
+
+A tab that is connected over SSH knows where it is. Cmd+T opens the next tab on the same server, with the same options. (Port forwardings are left out, the first tab already has those.)
+
+If a connection breaks, because the train went into a tunnel or the server restarts, Crust puts the same `ssh` command back at the prompt. Press Return and you are there again, or just type something else. After a normal `exit` nothing happens. Reopened tabs, and the ones that come back after a restart, wait for that Return as well.
+
+This is about the `ssh` you type yourself. A script that calls it, or mosh, is not recognized.
+
+### Web servers
+
+Start a dev server and its port appears in the tab, for example `:3000`. A click opens it in the browser, and with several ports you get to choose.
+
+Crust looks for programs of the tab that wait for connections, so it does not matter which language or framework it is. It cannot see what runs in Docker or on another machine. Ports from 49152 up are left out, because programs pick those at random for themselves.
 
 ## When a tab needs you
 
@@ -98,22 +133,38 @@ Inside a repository the status bar shows the branch, without any setup in your s
 
 An unfinished merge, rebase or the like is named there, too. A repository can bring settings that make git run programs. Those are ignored here, because it all happens by itself and also in a folder you have just downloaded.
 
+## Kubernetes
+
+The status bar shows the context and the namespace the next `kubectl` would use. It turns red if one of the names, or that of the cluster, looks like production: `prod`, `prd` or `live`, but not `non-prod` or `preprod`. Point at it for the full names. In a tab that is connected over SSH there is nothing, because the server has its own idea of that.
+
+Crust reads this from the files `kubectl` uses, and never calls `kubectl` itself. If a tab has its own `KUBECONFIG`, Crust finds out from the next program you run in it. When your shell sets it at the start, a new tab shows nothing until then, rather than the wrong cluster.
+
+If a `port-forward`, a `logs -f` or a shell in a pod breaks off, the same command is back at the prompt and Return starts it again, just like with SSH. If you end it with Ctrl+C or `exit`, it stays that way. Commands with a pipe or a `>` are left alone, and so is `logs -f` when the pod simply ends, because it says nothing then.
+
+Hold Cmd and click on a pod in the output of `kubectl get pods`, or on something like `pod/web-1`, and choose between its logs, its description and a shell. The command goes to the prompt with the namespace and context of the list, and it is yours to run or to change. If the tab is busy, it goes to a new one. When Crust cannot tell for sure which namespace or cluster the list was from, for instance with `-n $NS`, there is no menu.
+
+You can switch off the part in the status bar in the settings. All of this knows `kubectl`, `kubecolor` and `oc`, also behind an alias, but not k9s.
+
 ## Claude Code
 
-Two things work here without any setup. Shift+Return starts a new line in Claude Code (and in every other program that knows the kitty keyboard protocol), and Crust hears from Claude Code when it needs you, see above.
+Cmd+K asks it about what is in the terminal, see [above](#ask-the-terminal). Two more things work without any setup. Shift+Return starts a new line in Claude Code (and in every other program that knows the kitty keyboard protocol), and Crust hears from Claude Code when it needs you, see above.
 
-The third is the pair of bars at the right end of the status bar: how much of your 5-hour limit and of your weekly limit is used. They turn yellow at 70 % and red at 90 %. Point at them to see when each limit starts over.
+Then there is the pair of bars at the right end of the status bar: how much of your 5-hour limit and of your weekly limit is used. They turn yellow at 70 % and red at 90 %. Point at them to see when each limit starts over.
 
 - Crust asks the `claude` it finds on your Mac with `/usage`. That costs no tokens, and Crust never touches your login.
 - It asks every five minutes while the window is visible, and shortly after Claude Code has finished something.
 - You have to be signed in to Claude Code with a Claude plan. With an API key there are no such limits, so there are no bars. The settings tell you what is missing.
 - Anthropic calls the format of the answer experimental. If it changes, the bars disappear until I have caught up.
 
-Crust is not started from a shell, so variables from your `.zshrc` such as `CLAUDE_CONFIG_DIR` do not reach it. If `claude` is in an unusual place, enter it in the settings under "Override Claude path".
+Crust is not started from a shell, so variables from your `.zshrc` such as `CLAUDE_CONFIG_DIR` do not reach it. If `claude` is in an unusual place, enter it in the settings under AI, next to "Program".
+
+### Codex instead
+
+If you use Codex, select it in the settings under AI. It then answers your questions, and the bars belong to your ChatGPT plan. Everything above works the same way: Crust asks the `codex` on your Mac, that costs nothing, and you have to be signed in with the plan and not with an API key. How long the limits last depends on the plan, so the labels come from Codex.
 
 ### Claude Code in a virtual machine
 
-The limits belong to your account, not to a computer. So if you only use Claude Code in a VM or on some other machine, Crust can ask it there over SSH.
+Your account and its limits don't belong to one computer. So if you only use Claude Code in a VM or on some other machine, Crust can ask it there over SSH, for the bars as well as for your questions.
 
 Your Mac has to get into that machine with a key, without typing a password. Log in once by hand, otherwise SSH does not know the machine yet. (If it is a Mac, SSH is called "Remote Login" there, in System Settings under General > Sharing, and it is off at first.)
 
@@ -127,11 +178,12 @@ Then save this on your own Mac, for example as `~/claude-vm.sh`:
 
 ```sh
 #!/bin/zsh
-exec ssh -o BatchMode=yes me@my-vm \
+[[ -t 0 ]] && tty=-t
+exec ssh $tty -o BatchMode=yes me@my-vm \
   '~/.local/bin/claude' ${(q)@}
 ```
 
-Replace `me@my-vm`, and the path too if `claude` is somewhere else over there. Make it executable with `chmod +x ~/claude-vm.sh` and enter `~/claude-vm.sh` in the settings under "Override Claude path". The ? next to the field shows the same script and copies it for you.
+Replace `me@my-vm`, and the path too if `claude` is somewhere else over there. Make it executable with `chmod +x ~/claude-vm.sh` and enter `~/claude-vm.sh` in the settings under AI, next to "Program". The ? next to the field shows the same script and copies it for you. With Codex selected, it is the one for Codex.
 
 If no bars appear, run `~/claude-vm.sh -p /usage` in a tab to see what is wrong. While the machine is off, the last numbers stay until their limit starts over.
 
@@ -170,23 +222,33 @@ Drag files or folders from the Finder into the window and their paths appear at 
 
 Crust starts when you log in and waits in the background until you press the hotkey. Without a hotkey it opens its window right away, because there would be no other way to get to it.
 
-The tabs come back in the folders they were in, also after a crash. The programs in them do not, and neither does the old output. A folder that no longer exists becomes your home folder. If you close the last tab yourself, the next start is a fresh one.
+The tabs come back with their names and in the folders they were in, also after a crash. The programs in them do not, and neither does the old output. A folder that no longer exists becomes your home folder. If you close the last tab yourself, the next start is a fresh one.
 
 Both can be switched off in the settings. If you remove Crust from the login items in System Settings, it stays removed.
+
+## New versions
+
+Four times a day Crust looks whether there is a new version. If so, a small arrow appears next to the tabs, and the Crust menu gets an entry, too. Both show what is new, straight from the [changelog](CHANGELOG.md), with a button that leads to the download. Crust installs nothing by itself.
+
+For this it asks GitHub for the address of the latest release and, if that is a newer one, for the changelog. Nothing else is sent. "Look for new versions" in the settings switches it off.
 
 ## Keys
 
 | Key | |
 | --- | --- |
 | Cmd+T, Cmd+W | open, close a tab |
+| Cmd+Shift+T | bring back the tab closed last |
+| Cmd+Shift+R | name the tab |
 | Cmd+1 to Cmd+9 | go to a tab |
 | Cmd+Shift+Left, Cmd+Shift+Right | previous, next tab |
 | Cmd+Left, Cmd+Right | back, forward by a word |
 | Home, End | start, end of the line |
 | Shift+Return | new line, in programs that support it |
 | Cmd+Backspace | delete the line |
-| Cmd+click | open a link or file |
-| Cmd+K | clear the buffer |
+| Cmd+click | open a link or file, or the menu of a pod |
+| Cmd+K | ask Claude Code or Codex |
+| Cmd+N | begin a new chat, while the line for questions is open |
+| Cmd+Shift+K | clear the buffer |
 | Cmd+Plus, Cmd+Minus, Cmd+0 | font size |
 | Cmd+Comma | settings |
 | Ctrl+Cmd+F | full screen |
@@ -215,7 +277,7 @@ cd crust
 cp -R dist/Crust.app /Applications/
 ```
 
-The tests that need no window run with `cargo test`. Another one starts the real app and operates it. It takes the keyboard for about a minute and a half and needs an unlocked screen, so it only runs if you ask for it:
+The tests that need no window run with `cargo test`. Another one starts the real app and operates it. It takes the keyboard for about two minutes and needs an unlocked screen, so it only runs if you ask for it:
 
 ```sh
 CRUST_UI_TEST=/tmp/crust-shots cargo test --test ui

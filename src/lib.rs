@@ -1,0 +1,29 @@
+//! A small native terminal for macOS.
+
+pub mod activity;
+pub mod app;
+pub mod archive;
+pub mod boxdraw;
+pub mod buffers;
+pub mod config;
+pub mod effects;
+pub mod font;
+pub mod git;
+pub mod hotkey;
+pub mod input;
+pub mod limits;
+pub mod links;
+pub mod login;
+pub mod metrics;
+pub mod notices;
+pub mod profile;
+pub mod renderer;
+pub mod session;
+pub mod settings;
+pub mod signals;
+pub mod stage;
+pub mod statusbar;
+pub mod tabbar;
+pub mod theme;
+pub mod ui;
+pub mod view;

@@ -1,0 +1,1510 @@
+//! Ties everything together: window, tabs, settings, hotkey.
+
+use std::cell::{Cell, OnceCell, Ref, RefCell};
+use std::path::PathBuf;
+use std::ptr::NonNull;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::event::Event;
+use block2::RcBlock;
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::*;
+use objc2_foundation::*;
+
+use crate::activity::{self, Call, Change};
+use crate::config::{self, Animation, FONT_SIZES, Settings};
+use crate::effects::{self, Toggle};
+use crate::git;
+use crate::hotkey::{self, Hotkey, Registration};
+use crate::limits::{self, Limits};
+use crate::login;
+use crate::metrics::Sampler;
+use crate::notices;
+use crate::profile;
+use crate::renderer;
+use crate::session::{self, GridSize, News, Session};
+use crate::settings::SettingsWindow;
+use crate::signals::{self, Signal, State};
+use crate::stage::{Kit, Later, Stage};
+use crate::statusbar::{self, StatusBar};
+use crate::tabbar::TabBar;
+use crate::ui::{self, rect};
+use crate::view::{TerminalView, color_reply, set_pasteboard};
+
+/// How often the status bar updates.
+const INTERVAL: f64 = 2.0;
+/// Tabs to bring back at most. More would only be a sign of something broken.
+const MANY: usize = 30;
+
+pub struct App {
+    mtm: MainThreadMarker,
+    window: Retained<NSWindow>,
+    tab_bar: Retained<TabBar>,
+    view: Retained<TerminalView>,
+    status_bar: Retained<StatusBar>,
+    title_height: f64,
+
+    tabs: RefCell<Vec<Rc<Session>>>,
+    active: Cell<usize>,
+    next_id: Cell<u64>,
+    grid: Cell<GridSize>,
+    labels_due: Cell<bool>,
+    /// Directories of the tabs as they were saved last, and the selected one.
+    saved_tabs: RefCell<(Vec<String>, usize)>,
+    git: RefCell<git::Watch>,
+    limits: RefCell<limits::Watch>,
+    /// What Claude Code said about its limits last.
+    limits_answer: Cell<limits::Answer>,
+    /// The user is writing a command. What the shell prints meanwhile is only its echo.
+    typing: Cell<bool>,
+    /// Started by the system at login, and not used since.
+    in_background: Cell<bool>,
+    /// A second look at the running commands is on its way.
+    look_again: Cell<bool>,
+
+    prefs: Retained<NSUserDefaults>,
+    settings: RefCell<Settings>,
+    settings_window: OnceCell<Retained<SettingsWindow>>,
+
+    hotkey: RefCell<Option<Registration>>,
+    toggle: Cell<Option<Toggle>>,
+    stage: RefCell<Option<Stage>>,
+    /// Shaders of the selected animation, if it needs any.
+    kit: RefCell<Option<(Animation, Later)>>,
+    /// How many times the stage was used.
+    stages: Cell<u32>,
+    /// Icon in the menu bar. Stands in for the menus, which disappear together with the Dock icon.
+    menu_icon: RefCell<Option<Retained<NSStatusItem>>>,
+    /// The app is about to come to the front for the settings, not for the terminal.
+    only_settings: Cell<bool>,
+    /// When the Dock icon was last switched on or off, and the window in front at that time.
+    dock_switched: Cell<Option<(Instant, isize)>>,
+    sampler: RefCell<Sampler>,
+    timer: RefCell<Option<Retained<NSTimer>>>,
+}
+
+thread_local! {
+    static APP: Cell<Option<&'static App>> = const { Cell::new(None) };
+}
+
+/// The running app. Only available on the main thread and after launch.
+pub fn app() -> &'static App {
+    try_app().expect("app is running")
+}
+
+pub fn try_app() -> Option<&'static App> {
+    APP.get()
+}
+
+pub fn run() {
+    let mtm = MainThreadMarker::new().expect("main runs on the main thread");
+    // From Info.plist and only meant for this process, which has read it by now.
+    // SAFETY: No other thread is running yet.
+    unsafe { std::env::remove_var("MallocSpaceEfficient") };
+    renderer::warm_up();
+    let ns_app = NSApplication::sharedApplication(mtm);
+    let saved = Settings::load(&NSUserDefaults::standardUserDefaults());
+    ns_app.setActivationPolicy(policy(saved.is_none_or(|s| s.dock_icon)));
+    let delegate = Delegate::new(mtm);
+    ns_app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    ns_app.run();
+}
+
+/// Without an icon in the Dock an app has no menu bar and no place in Command-Tab either.
+fn policy(dock_icon: bool) -> NSApplicationActivationPolicy {
+    if dock_icon {
+        NSApplicationActivationPolicy::Regular
+    } else {
+        NSApplicationActivationPolicy::Accessory
+    }
+}
+
+pub fn on_main(f: impl FnOnce(&'static App) + Send + 'static) {
+    DispatchQueue::main().exec_async(move || {
+        if let Some(app) = try_app() {
+            f(app);
+        }
+    });
+}
+
+extern "C" fn hotkey_pressed() {
+    app().toggle();
+}
+
+impl App {
+    fn start(mtm: MainThreadMarker, delegate: &Delegate) -> Result<(), String> {
+        let prefs = NSUserDefaults::standardUserDefaults();
+        // Holding a key repeats it instead of offering accents.
+        prefs.setBool_forKey(false, ns_string!("ApplePressAndHoldEnabled"));
+        let settings = Settings::load(&prefs).unwrap_or_else(|| {
+            let mut s = Settings {
+                claude_path: config::claude_path(&prefs),
+                ..Settings::default()
+            };
+            if let Some(profile) = profile::installed() {
+                s.adopt(profile);
+            }
+            s.save(&prefs);
+            s
+        });
+
+        NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect(0.0, 0.0, 960.0, 560.0),
+                NSWindowStyleMask::Titled
+                    | NSWindowStyleMask::Closable
+                    | NSWindowStyleMask::Miniaturizable
+                    | NSWindowStyleMask::Resizable
+                    | NSWindowStyleMask::FullSizeContentView,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setTitlebarAppearsTransparent(true);
+        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setAppearance(
+            NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref(),
+        );
+        window.setContentMinSize(NSSize::new(360.0, 180.0));
+        window.setAcceptsMouseMovedEvents(true);
+        // Appears on the space the user is looking at, not where it was last.
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::MoveToActiveSpace
+                | NSWindowCollectionBehavior::FullScreenPrimary,
+        );
+        let title_height = window.frame().size.height - window.contentLayoutRect().size.height;
+
+        let view = TerminalView::new(mtm, (settings.font.clone(), settings.font_size))?;
+        let app: &'static App = Box::leak(Box::new(App {
+            mtm,
+            tab_bar: TabBar::new(mtm),
+            status_bar: StatusBar::new(mtm),
+            view,
+            window,
+            title_height,
+            tabs: RefCell::default(),
+            active: Cell::new(0),
+            next_id: Cell::new(1),
+            grid: Cell::new(GridSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            }),
+            labels_due: Cell::new(false),
+            saved_tabs: RefCell::default(),
+            git: RefCell::default(),
+            limits: RefCell::default(),
+            limits_answer: Cell::default(),
+            typing: Cell::new(false),
+            in_background: Cell::new(false),
+            look_again: Cell::new(false),
+            prefs,
+            settings: RefCell::new(settings),
+            settings_window: OnceCell::new(),
+            hotkey: RefCell::default(),
+            toggle: Cell::new(None),
+            stage: RefCell::default(),
+            kit: RefCell::default(),
+            stages: Cell::default(),
+            menu_icon: RefCell::default(),
+            only_settings: Cell::new(false),
+            dock_switched: Cell::new(None),
+            sampler: RefCell::default(),
+            timer: RefCell::default(),
+        }));
+        APP.set(Some(app));
+
+        app.window.center();
+        app.window.setFrameAutosaveName(ns_string!("main"));
+        app.layout();
+        let root = app
+            .window
+            .contentView()
+            .expect("new windows have a content view");
+        for part in [&*app.view as &NSView, &app.tab_bar, &app.status_bar] {
+            root.addSubview(part);
+        }
+        app.window
+            .setDelegate(Some(ProtocolObject::from_ref(delegate)));
+        app.window.makeFirstResponder(Some(&app.view));
+
+        hotkey::install(hotkey_pressed);
+        app.pause_hotkey(false);
+        // After a login the window only appears once somebody asks for it, if there is a way to.
+        let hidden = app.hotkey.borrow().is_some() && login::is_reason_for_start();
+        app.in_background.set(hidden);
+        if !hidden {
+            app.show();
+        }
+        // Comes after the window, which does not need to wait for it.
+        build_menu(mtm);
+        app.update_menu_icon();
+        // Not needed before the first use of the hotkey, and starting is busy enough as it is.
+        let later = dispatch2::DispatchTime::NOW.time(1_000_000_000);
+        let _ = DispatchQueue::main().after(later, || {
+            let app = self::app();
+            app.prepare_animation();
+            let wanted = app.settings().start_at_login;
+            if login::sync(wanted, &app.prefs) != wanted {
+                app.change(|s| s.start_at_login = !wanted);
+            }
+        });
+        Ok(())
+    }
+
+    // Layout and settings
+
+    fn layout(&self) {
+        let size = self
+            .window
+            .contentView()
+            .expect("content view")
+            .bounds()
+            .size;
+        let settings = self.settings.borrow();
+        let bottom = if settings.status_bar {
+            statusbar::HEIGHT
+        } else {
+            0.0
+        };
+        let (w, h, top) = (size.width, size.height, self.title_height);
+        let stretch = NSAutoresizingMaskOptions::ViewWidthSizable;
+        self.tab_bar
+            .setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewMinYMargin);
+        self.status_bar
+            .setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        self.view
+            .setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewHeightSizable);
+        self.status_bar.setHidden(!settings.status_bar);
+        drop(settings);
+        self.tab_bar.setFrame(rect(0.0, h - top, w, top));
+        self.status_bar
+            .setFrame(rect(0.0, 0.0, w, statusbar::HEIGHT));
+        self.view
+            .setFrame(rect(0.0, bottom, w, (h - top - bottom).max(1.0)));
+    }
+
+    pub fn settings(&self) -> Ref<'_, Settings> {
+        self.settings.borrow()
+    }
+
+    /// Changes settings, saves them and applies them right away.
+    pub fn change(&self, f: impl FnOnce(&mut Settings)) {
+        f(&mut self.settings.borrow_mut());
+        self.settings.borrow().save(&self.prefs);
+        self.apply();
+    }
+
+    fn apply(&self) {
+        let (font, blur) = {
+            let s = self.settings.borrow();
+            ((s.font.clone(), s.font_size), s.blur)
+        };
+        effects::set_blur(&self.window, blur);
+        self.view.set_font(font);
+        self.layout();
+        self.view.request_frame();
+        self.tab_bar.setNeedsDisplay(true);
+        self.status_bar.setNeedsDisplay(true);
+        self.window.invalidateShadow();
+        self.prepare_animation();
+        if let Some(w) = self.settings_window.get() {
+            w.refresh(&self.settings.borrow());
+        }
+    }
+
+    fn open_settings(&self) {
+        let window = self
+            .settings_window
+            .get_or_init(|| SettingsWindow::new(self.mtm));
+        window.refresh(&self.settings.borrow());
+        window.explain_limits(self.limits_answer.get());
+        // The icon in the menu bar can be used from any other app.
+        let ns_app = self.ns_app();
+        if !ns_app.isActive() {
+            self.in_background.set(false);
+            self.only_settings.set(true);
+            ns_app.unhideWithoutActivation();
+        }
+        window.show();
+        #[allow(deprecated)] // See `show`.
+        ns_app.activateIgnoringOtherApps(true);
+    }
+
+    /// Without a menu bar there is nothing left to do here once the last window is closed.
+    pub fn settings_closed(&self) {
+        if !self.settings.borrow().dock_icon && !self.is_shown() {
+            self.ns_app().hide(None);
+        }
+    }
+
+    /// There is always one way to the settings that can be seen: the menus or this icon.
+    fn update_menu_icon(&self) {
+        let wanted = !self.settings.borrow().dock_icon;
+        let mut icon = self.menu_icon.borrow_mut();
+        if wanted && icon.is_none() {
+            *icon = Some(menu_icon(self.mtm));
+        } else if !wanted && let Some(old) = icon.take() {
+            NSStatusBar::systemStatusBar().removeStatusItem(&old);
+        }
+    }
+
+    pub fn menu_icon(&self) -> Option<Retained<NSStatusItem>> {
+        self.menu_icon.borrow().clone()
+    }
+
+    pub fn set_start_at_login(&self, on: bool) {
+        let result = login::set(on, &self.prefs);
+        self.change(|s| s.start_at_login = on && result.is_ok());
+        if let Err(e) = result {
+            ui::inform(self.mtm, "Crust could not change the login items.", &e);
+        }
+    }
+
+    pub fn set_restore_tabs(&self, on: bool) {
+        self.change(|s| s.restore_tabs = on);
+        self.save_tabs();
+    }
+
+    pub fn set_dock_icon(&self, on: bool) {
+        self.change(|s| s.dock_icon = on);
+        let ns_app = self.ns_app();
+        let front = ns_app.keyWindow().map_or(0, |w| w.windowNumber());
+        self.dock_switched.set(Some((Instant::now(), front)));
+        ns_app.setActivationPolicy(policy(on));
+        self.update_menu_icon();
+        self.show_marks();
+        // Without the icon macOS puts the app in the background by itself. With it the menu bar
+        // stays with the app before, until this one comes to the front anew. The Dock can take
+        // over for a moment without anything to see, since it has no windows.
+        if on {
+            let dock = NSRunningApplication::runningApplicationsWithBundleIdentifier(ns_string!(
+                "com.apple.dock"
+            ));
+            if let Some(dock) = dock.firstObject() {
+                dock.activateWithOptions(NSApplicationActivationOptions::empty());
+            }
+        }
+    }
+
+    /// Brings the app back if it only lost the focus because of the Dock icon.
+    fn resigned(&self) {
+        let Some((when, front)) = self.dock_switched.get() else {
+            return;
+        };
+        if when.elapsed() > Duration::from_millis(500) {
+            return self.dock_switched.set(None);
+        }
+        on_main(move |app| {
+            let ns_app = app.ns_app();
+            #[allow(deprecated)] // See `show`.
+            ns_app.activateIgnoringOtherApps(true);
+            if let Some(window) = ns_app.windowWithWindowNumber(front) {
+                window.makeKeyAndOrderFront(None);
+            }
+        });
+    }
+
+    fn zoom_font(&self, step: Option<f64>) {
+        self.change(|s| {
+            let size = step.map_or(Settings::default().font_size, |d| s.font_size + d);
+            s.font_size = size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
+        });
+    }
+
+    // Hotkey
+
+    pub fn set_hotkey(&self, key: Option<Hotkey>) {
+        self.hotkey.replace(None);
+        if let Some(key) = &key
+            && Registration::new(key).is_none()
+        {
+            self.pause_hotkey(false);
+            ui::inform(
+                self.mtm,
+                &format!("{} is already taken.", key.label),
+                "Another app uses this shortcut. Please choose a different one.",
+            );
+            return;
+        }
+        self.change(|s| s.hotkey = key);
+        self.pause_hotkey(false);
+    }
+
+    /// Releases the hotkey, or claims it again.
+    pub fn pause_hotkey(&self, pause: bool) {
+        self.hotkey.replace(None);
+        if !pause {
+            let key = self
+                .settings
+                .borrow()
+                .hotkey
+                .as_ref()
+                .and_then(Registration::new);
+            self.hotkey.replace(key);
+        }
+    }
+
+    // Showing and hiding
+
+    fn ns_app(&self) -> Retained<NSApplication> {
+        NSApplication::sharedApplication(self.mtm)
+    }
+
+    pub fn view(&self) -> &TerminalView {
+        &self.view
+    }
+
+    fn is_shown(&self) -> bool {
+        self.window.isVisible() && !self.ns_app().isHidden() && !self.window.isMiniaturized()
+    }
+
+    /// Hides the window if it is in front, otherwise brings it there.
+    fn toggle(&self) {
+        let leaving = self.toggle.get().is_some_and(|t| !t.showing);
+        let in_front = self.is_shown()
+            && self.ns_app().isActive()
+            && self.window.isOnActiveSpace()
+            && !leaving;
+        if !in_front {
+            self.show();
+        } else if self
+            .window
+            .styleMask()
+            .contains(NSWindowStyleMask::FullScreen)
+        {
+            // A full screen window has its own space, macOS does the transition there.
+            self.ns_app().hide(None);
+        } else {
+            self.animate(false, self.animation());
+        }
+    }
+
+    pub fn show(&self) {
+        let first = self.tabs.borrow().is_empty();
+        self.in_background.set(false);
+        if first {
+            self.open_first_tabs();
+        }
+        let appear = !self.is_shown();
+        let ns_app = self.ns_app();
+        ns_app.unhideWithoutActivation();
+        if self.window.isMiniaturized() {
+            self.window.deminiaturize(None);
+        } else if appear {
+            self.window.setAlphaValue(0.0);
+        }
+        if appear {
+            self.view.draw_now();
+        }
+        self.window.makeKeyAndOrderFront(None);
+        #[allow(deprecated)] // The new call only asks politely, the hotkey has to work every time.
+        ns_app.activateIgnoringOtherApps(true);
+        effects::set_blur(&self.window, self.settings.borrow().blur);
+        self.view.request_frame();
+        if appear || self.toggle.get().is_some() {
+            // Starting should be quick, whatever is selected.
+            let fade = first.then_some(Animation::Fade);
+            self.animate(true, fade.unwrap_or(self.animation()));
+        }
+    }
+
+    fn animation(&self) -> Animation {
+        let selected = self.settings.borrow().animation;
+        let calm = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        if selected.is_staged() && calm {
+            Animation::Fade
+        } else {
+            selected
+        }
+    }
+
+    /// Compiles what the selected animation needs and forgets the rest.
+    fn prepare_animation(&self) {
+        let selected = self.animation();
+        if !selected.is_staged() {
+            self.kit.take();
+        } else if self.kit.borrow().as_ref().is_none_or(|k| k.0 != selected) {
+            let kit = Kit::prepare(selected, &self.view.device());
+            self.kit.replace(Some((selected, kit)));
+        }
+    }
+
+    /// Returns false if the animation cannot be shown.
+    fn set_stage(&self, kind: Animation) -> bool {
+        self.prepare_animation();
+        let bottom = if self.settings.borrow().status_bar {
+            statusbar::HEIGHT
+        } else {
+            0.0
+        };
+        let kit = self.kit.borrow();
+        let stage = kit
+            .as_ref()
+            .zip(self.view.picture())
+            .and_then(|(kit, picture)| {
+                // Different every time.
+                let seed = self.stages.replace(self.stages.get() + 1) % 64;
+                let bars = (self.title_height, bottom);
+                Stage::new(kind, &kit.1, &self.window, picture, bars, seed as f32)
+            });
+        *self.stage.borrow_mut() = stage;
+        self.stage.borrow().is_some()
+    }
+
+    fn animate(&self, showing: bool, mut kind: Animation) {
+        if let Some(mut running) = self.toggle.get() {
+            running.showing = showing;
+            self.toggle.set(Some(running));
+            return;
+        }
+        if kind.is_staged() && !self.set_stage(kind) {
+            kind = Animation::Fade;
+        }
+        let length = self.settings.borrow().durations[kind as usize];
+        self.toggle.set(Some(Toggle::new(showing, length)));
+        if self.animation_step(Duration::ZERO) {
+            return;
+        }
+        let last = Cell::new(Instant::now());
+        let step = RcBlock::new(move |timer: NonNull<NSTimer>| {
+            let elapsed = last.replace(Instant::now()).elapsed();
+            if app().animation_step(elapsed) {
+                // SAFETY: The timer is alive while its block runs.
+                unsafe { timer.as_ref() }.invalidate();
+            }
+        });
+        let timer =
+            unsafe { NSTimer::timerWithTimeInterval_repeats_block(1.0 / 120.0, true, &step) };
+        unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+    }
+
+    /// Returns true when the animation is over.
+    fn animation_step(&self, elapsed: Duration) -> bool {
+        let Some(mut t) = self.toggle.get() else {
+            return true;
+        };
+        // After a hitch it goes on from where it was, without a leap.
+        t.advance(elapsed.min(Duration::from_millis(50)));
+        if let Some(stage) = &mut *self.stage.borrow_mut() {
+            let window = t.handover();
+            stage.draw(t.gone(), 1.0 - window);
+            self.window.setAlphaValue(window);
+            if !t.showing && window == 0.0 {
+                self.leave();
+            }
+        } else {
+            let (alpha, mut scale, mut drop) = t.values();
+            if NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
+                (scale, drop) = (1.0, 0.0);
+            }
+            self.window.setAlphaValue(alpha);
+            effects::set_scale(&self.window, scale, drop);
+        }
+        if !t.finished() {
+            self.toggle.set(Some(t));
+            return false;
+        }
+        self.toggle.set(None);
+        if t.showing {
+            self.window.invalidateShadow();
+        } else {
+            self.leave();
+            effects::set_scale(&self.window, 1.0, 0.0);
+            self.window.setAlphaValue(1.0);
+        }
+        self.stage.take();
+        true
+    }
+
+    /// Puts the window away and gives the keyboard back to the app that had it before.
+    fn leave(&self) {
+        if self.window.isVisible() {
+            self.window.orderOut(None);
+            self.ns_app().hide(None);
+        }
+    }
+
+    // Tabs
+
+    pub fn active(&self) -> Option<Rc<Session>> {
+        self.tabs.borrow().get(self.active.get()).cloned()
+    }
+
+    /// Index of the selected tab and number of tabs.
+    pub fn tab_position(&self) -> (usize, usize) {
+        (self.active.get(), self.tabs.borrow().len())
+    }
+
+    fn session(&self, id: u64) -> Option<Rc<Session>> {
+        self.tabs.borrow().iter().find(|s| s.id == id).cloned()
+    }
+
+    /// Opens a tab in the directory of the current one.
+    pub fn new_tab(&self) {
+        if self.tabs.borrow().is_empty() {
+            // The tabs of last time may still be waiting. A single new one would replace them.
+            return self.show();
+        }
+        let directory = self.active().and_then(|s| s.directory());
+        self.add_tab(directory);
+        if !self.is_shown() {
+            self.show();
+        }
+    }
+
+    /// Opens the tabs of last time, or a single new one.
+    fn open_first_tabs(&self) {
+        let (mut directories, mut selected) = (Vec::new(), 0);
+        if self.settings.borrow().restore_tabs
+            && let Some(saved) = self.prefs.stringArrayForKey(ns_string!("tabs"))
+        {
+            directories = saved.iter().map(|s| PathBuf::from(s.to_string())).collect();
+            directories.truncate(MANY);
+            selected = self.prefs.integerForKey(ns_string!("selectedTab")).max(0) as usize;
+        }
+        for directory in &directories {
+            // One that is gone, or on a drive that is not there, leads home.
+            self.add_tab(Some(directory.clone()).filter(|d| d.is_dir()));
+        }
+        if self.tabs.borrow().is_empty() {
+            self.add_tab(None);
+        }
+        self.select_tab(selected);
+    }
+
+    /// Remembers the tabs for the next start. Happens all the time, because nobody announces a
+    /// crash or a power cut.
+    fn save_tabs(&self) {
+        let mut now = (Vec::new(), 0);
+        if self.settings.borrow().restore_tabs {
+            let tabs = self.tabs.borrow();
+            let directory = |s: &Rc<Session>| s.shell_directory().unwrap_or_default();
+            let directories = tabs.iter().map(directory);
+            now.0 = directories.map(|d| d.to_string_lossy().into()).collect();
+            now.1 = self.active.get();
+        }
+        if *self.saved_tabs.borrow() == now {
+            return;
+        }
+        let list: Vec<_> = now.0.iter().map(|d| NSString::from_str(d)).collect();
+        let list = NSArray::from_retained_slice(&list);
+        // SAFETY: A list of strings is what the preferences can hold.
+        unsafe { self.prefs.setObject_forKey(Some(&list), ns_string!("tabs")) };
+        self.prefs
+            .setInteger_forKey(now.1 as isize, ns_string!("selectedTab"));
+        self.saved_tabs.replace(now);
+    }
+
+    fn add_tab(&self, directory: Option<PathBuf>) {
+        let id = self.next_id.replace(self.next_id.get() + 1);
+        let notify = |id, news| match news {
+            News::Terminal(Event::Wakeup) => on_main(move |app| app.output(id)),
+            News::Terminal(event) => on_main(move |app| app.session_event(id, event)),
+            News::Program(signal) => on_main(move |app| app.program_says(id, signal)),
+        };
+        match Session::spawn(id, self.view.grid_size(), directory, None, notify) {
+            Ok(session) => {
+                self.tabs.borrow_mut().push(Rc::new(session));
+                self.select_tab(self.tabs.borrow().len() - 1);
+            }
+            Err(e) => ui::inform(self.mtm, "The shell could not be started.", &e.to_string()),
+        }
+    }
+
+    pub fn select_tab(&self, i: usize) {
+        if i >= self.tabs.borrow().len() {
+            return;
+        }
+        let before = self.active();
+        self.active.set(i);
+        let now = self.active();
+        if before.as_ref().map(|s| s.id) != now.as_ref().map(|s| s.id) {
+            if let Some(s) = before {
+                s.focus_changed(false);
+            }
+            if let Some(s) = now {
+                s.focus_changed(true);
+            }
+        }
+        if self.ns_app().isActive() && self.is_shown() {
+            self.seen();
+        }
+        self.window.makeFirstResponder(Some(&self.view));
+        self.view.request_frame();
+        self.update_labels();
+    }
+
+    pub fn cycle_tab(&self, step: isize) {
+        let n = self.tabs.borrow().len() as isize;
+        if n > 1 {
+            self.select_tab((self.active.get() as isize + step).rem_euclid(n) as usize);
+        }
+    }
+
+    /// Closes a tab, after asking if a program is still running in it.
+    pub fn close_tab_at(&self, i: usize) {
+        let Some(session) = self.tabs.borrow().get(i).cloned() else {
+            return;
+        };
+        let busy = session.running();
+        if busy.is_none_or(|name| {
+            let question = format!("Close the tab with “{name}”?");
+            ui::confirm(
+                self.mtm,
+                &question,
+                "The program is still running and will be ended.",
+                "Close",
+            )
+        }) {
+            self.remove_tab(session.id);
+        }
+    }
+
+    fn remove_tab(&self, id: u64) {
+        let Some(i) = self.tabs.borrow().iter().position(|s| s.id == id) else {
+            return;
+        };
+        let removed = self.tabs.borrow_mut().remove(i);
+        if removed.activity.borrow().unseen {
+            notices::withdraw(id);
+            self.show_marks();
+        }
+        drop(removed);
+        let left = self.tabs.borrow().len();
+        if left == 0 {
+            // Whoever closes everything wants to begin anew.
+            self.save_tabs();
+            self.window.orderOut(None);
+            return;
+        }
+        let active = self.active.get();
+        let next = if i < active {
+            active - 1
+        } else {
+            active.min(left - 1)
+        };
+        self.active.set(next);
+        self.select_tab(next);
+    }
+
+    /// Asks before ending running programs. `verb` names the button.
+    fn may_end_all(&self, verb: &str) -> bool {
+        let busy: Vec<String> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|s| s.running())
+            .collect();
+        busy.is_empty()
+            || ui::confirm(
+                self.mtm,
+                &format!("{verb} and end running programs?"),
+                &format!("Still running: {}", busy.join(", ")),
+                verb,
+            )
+    }
+
+    pub fn resize_sessions(&self, size: GridSize) {
+        if self.grid.replace(size) != size {
+            for session in &*self.tabs.borrow() {
+                session.resize(size);
+            }
+        }
+    }
+
+    pub fn trim_sessions(&self) {
+        for session in &*self.tabs.borrow() {
+            // Nobody draws tabs in the background, so they would not report any more output.
+            session.acknowledge();
+            session.trim();
+        }
+        // The last output before that may have been the end of a command.
+        self.watch_commands();
+    }
+
+    // Events from the sessions
+
+    fn output(&self, id: u64) {
+        if self.active().is_some_and(|s| s.id == id) {
+            self.view.request_frame();
+        }
+        self.view.trim_later();
+        // A command may have changed the directory or started a program. Looking a moment later
+        // catches the result and keeps the effort low while a program prints a lot.
+        if !self.labels_due.replace(true) {
+            let soon = dispatch2::DispatchTime::NOW.time(150_000_000);
+            let _ = DispatchQueue::main().after(soon, || {
+                if let Some(app) = try_app() {
+                    app.labels_due.set(false);
+                    // Commands change files, and the prompt after them says that they are done.
+                    let running = || app.active().is_some_and(|s| s.running().is_some());
+                    if !app.typing.get() || running() {
+                        app.git.borrow_mut().touch();
+                    }
+                    app.watch_commands();
+                    app.update_labels();
+                }
+            });
+        }
+    }
+
+    // Calling the user
+
+    /// Finds out which commands have ended.
+    fn watch_commands(&self) {
+        let tabs = self.tabs.borrow().clone();
+        let mut unsure = false;
+        for session in &tabs {
+            let running = session.running();
+            let change = session.activity.borrow_mut().watch(running, Instant::now());
+            match change {
+                Change::None => {}
+                Change::Unsure => unsure = true,
+                Change::Over(call) => {
+                    session.tidy_keyboard();
+                    if let Some(call) = call {
+                        self.call_user(session, call);
+                    }
+                }
+            }
+        }
+        if unsure && !self.look_again.replace(true) {
+            let soon = dispatch2::DispatchTime::NOW.time(activity::PAUSE.as_nanos() as i64);
+            let _ = DispatchQueue::main().after(soon, || {
+                app().look_again.set(false);
+                app().watch_commands();
+            });
+        }
+    }
+
+    fn program_says(&self, id: u64, signal: Signal) {
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        let call = match signal {
+            Signal::AsksForStatus => return session.write(signals::STATUS_ANSWER),
+            Signal::Status(status) => {
+                let resting = matches!(status.state, State::Idle | State::Done | State::Error);
+                if resting && status.app.as_deref() == Some("claude-code") {
+                    self.limits.borrow_mut().touch();
+                }
+                session.activity.borrow_mut().report(status)
+            }
+            Signal::Message { title, text } => Some(Call {
+                title: title.unwrap_or_else(|| shown(&session.label())),
+                text,
+            }),
+        };
+        if let Some(call) = call {
+            self.call_user(&session, call);
+        }
+    }
+
+    /// Marks a tab, and shows a message if the whole app is out of sight.
+    fn call_user(&self, session: &Session, call: Call) {
+        let in_front = self.is_shown() && self.ns_app().isActive();
+        if in_front && self.active().is_some_and(|s| s.id == session.id) {
+            return;
+        }
+        let mut activity = session.activity.borrow_mut();
+        activity.unseen = true;
+        let notify = !in_front && self.settings.borrow().notify;
+        if notify && activity.may_call(Instant::now()) {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let place = session.shell_directory().unwrap_or_default();
+            let place = session::shorten(&place.to_string_lossy(), &home);
+            notices::show(session.id, call, place);
+        }
+        drop(activity);
+        self.show_marks();
+    }
+
+    /// The user looks at the selected tab, so its mark has done its job.
+    fn seen(&self) {
+        let Some(session) = self.active() else { return };
+        if std::mem::take(&mut session.activity.borrow_mut().unseen) {
+            notices::withdraw(session.id);
+            self.show_marks();
+        }
+    }
+
+    fn show_marks(&self) {
+        let unseen = |s: &Rc<Session>| s.activity.borrow().unseen;
+        let count = self.tabs.borrow().iter().filter(|s| unseen(s)).count();
+        let text = (count > 0).then(|| NSString::from_str(&count.to_string()));
+        self.ns_app().dockTile().setBadgeLabel(text.as_deref());
+        if let Some(icon) = &*self.menu_icon.borrow() {
+            draw_menu_icon(icon, self.mtm, count > 0);
+        }
+        self.update_labels();
+    }
+
+    /// Opens the tab a message came from, or just the window if it is gone.
+    pub fn show_tab(&self, id: Option<u64>) {
+        let place = self.tabs.borrow().iter().position(|s| Some(s.id) == id);
+        if let Some(i) = place {
+            self.select_tab(i);
+        }
+        self.show();
+    }
+
+    pub fn set_notify(&self, on: bool) {
+        self.change(|s| s.notify = on);
+        if on {
+            notices::ask(|granted| {
+                if !granted {
+                    ui::inform(
+                        app().mtm,
+                        "macOS does not allow Crust to show messages.",
+                        "You can change that in System Settings under Notifications.",
+                    );
+                }
+            });
+        }
+    }
+
+    fn session_event(&self, id: u64, event: Event) {
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        match event {
+            Event::Title(title) => {
+                session.title.replace(Some(title));
+                self.update_labels();
+            }
+            Event::ResetTitle => {
+                session.title.replace(None);
+                self.update_labels();
+            }
+            Event::PtyWrite(text) => session.write(text.into_bytes()),
+            Event::ColorRequest(index, format) => {
+                session.write(format(color_reply(index, &session)).into_bytes());
+            }
+            Event::TextAreaSizeRequest(format) => {
+                session.write(format(self.grid.get().into()).into_bytes());
+            }
+            Event::ClipboardStore(_, text) => set_pasteboard(&text),
+            Event::Bell => {
+                NSBeep();
+                // Whoever has something better to say than that says it, too.
+                if !session.activity.borrow().unseen {
+                    let title = shown(&session.label());
+                    let text = "Rang the bell".into();
+                    self.call_user(&session, Call { title, text });
+                }
+            }
+            Event::ChildExit(_) | Event::Exit => self.remove_tab(id),
+            _ => {}
+        }
+    }
+
+    fn update_labels(&self) {
+        let labels: Vec<String> = self.tabs.borrow().iter().map(|s| s.label()).collect();
+        if let Some(label) = labels.get(self.active.get()) {
+            self.window.setTitle(&NSString::from_str(label));
+        }
+        let unseen = |s: &Rc<Session>| s.activity.borrow().unseen;
+        let marks = self.tabs.borrow().iter().map(unseen).collect();
+        self.tab_bar.update(labels, marks, self.active.get());
+        self.save_tabs();
+        self.watch_git();
+    }
+
+    /// Notes a key press. `entered` says whether it has started a command.
+    pub fn typed(&self, entered: bool) {
+        self.typing.set(!entered);
+        if entered {
+            self.git.borrow_mut().touch();
+        }
+    }
+
+    /// Keeps the branch in the status bar up to date, as long as somebody can see it.
+    fn watch_git(&self) {
+        let visible = self
+            .window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible);
+        let Some(session) = self.active() else {
+            return;
+        };
+        if !visible || !self.settings.borrow().status_bar {
+            return;
+        }
+        let directory = session.directory();
+        let in_use = self.window.isKeyWindow();
+        let Some(pid) = self.git.borrow_mut().ask(directory.clone(), in_use) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let summary = directory.as_ref().and_then(|d| git::summarize(d, &pid));
+            on_main(move |app| {
+                app.git.borrow_mut().answered();
+                // By now it may be another tab or directory, which gets its own answer.
+                if app.active().and_then(|s| s.directory()) == directory {
+                    app.status_bar.set_git(summary);
+                }
+                app.watch_git();
+            });
+        });
+    }
+
+    /// Keeps the limits of Claude Code in the status bar up to date. Only called while somebody can
+    /// see it.
+    fn watch_limits(&self) {
+        let wanted = self.settings.borrow().limits;
+        let known = match self.limits_answer.get() {
+            limits::Answer::Known(limits) if wanted => limits,
+            _ => Limits::default(),
+        };
+        let now = known.at(NSDate::now().timeIntervalSince1970());
+        self.status_bar.set_limits(now);
+        let mut watch = self.limits.borrow_mut();
+        if now != known {
+            watch.touch();
+        }
+        if !wanted || !watch.is_due(Instant::now()) {
+            return;
+        }
+        let chosen = self.settings.borrow().claude_path.clone();
+        std::thread::spawn(move || {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+            let answer = limits::ask(&chosen, &home);
+            on_main(move |app| app.limits_answered(&chosen, answer));
+        });
+    }
+
+    /// Asks there right away, so that the settings can tell whether it works.
+    pub fn set_claude_path(&self, path: &str) {
+        if self.settings.borrow().claude_path == path {
+            return;
+        }
+        self.change(|s| s.claude_path = path.into());
+        self.limits.take();
+        self.limits_answer.take();
+        if let Some(w) = self.settings_window.get() {
+            w.explain_limits(self.limits_answer.get());
+        }
+        self.watch_limits();
+    }
+
+    fn limits_answered(&self, chosen: &str, answer: limits::Answer) {
+        if self.settings.borrow().claude_path != chosen {
+            return;
+        }
+        self.limits.borrow_mut().answered();
+        let before = self.limits_answer.get();
+        let still_known = matches!(before, limits::Answer::Known(_));
+        if answer == before || answer == limits::Answer::Failed && still_known {
+            return;
+        }
+        self.limits_answer.set(answer);
+        self.watch_limits();
+        if let Some(w) = self.settings_window.get() {
+            w.explain_limits(answer);
+        }
+    }
+
+    // Window events
+
+    /// The status bar only costs time while somebody can see it.
+    fn visibility_changed(&self) {
+        let visible = self
+            .window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible);
+        if !visible {
+            if let Some(timer) = self.timer.take() {
+                timer.invalidate();
+            }
+            // A window that is merely covered still shows up in Mission Control.
+            if !self.window.isVisible() {
+                self.view.release_buffers();
+            }
+        } else if self.timer.borrow().is_none() {
+            self.sampler.borrow_mut().restart();
+            self.measure();
+            let block = RcBlock::new(|_: NonNull<NSTimer>| app().measure());
+            let timer = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_repeats_block(INTERVAL, true, &block)
+            };
+            timer.setTolerance(INTERVAL / 5.0);
+            self.timer.replace(Some(timer));
+            self.view.request_frame();
+        }
+    }
+
+    fn measure(&self) {
+        if self.settings.borrow().status_bar {
+            self.status_bar.push(self.sampler.borrow_mut().sample());
+            self.watch_limits();
+        }
+        self.update_labels();
+    }
+
+    fn focus_changed(&self, focused: bool) {
+        if focused {
+            self.seen();
+        }
+        if let Some(session) = self.active() {
+            session.focus_changed(focused);
+        }
+        self.view.request_frame();
+    }
+}
+
+/// Turns App Nap off. macOS would otherwise slow the app down and hold back its timers as soon as
+/// the window is hidden, while programs keep running in it and the hotkey has to react at once.
+/// The Mac itself may still go to sleep.
+fn stay_awake() {
+    let options = NSActivityOptions::UserInitiatedAllowingIdleSystemSleep;
+    let reason = NSString::from_str("Programs run in the terminal");
+    let activity = NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, &reason);
+    // It lasts for as long as the object lives, which is until the app quits.
+    std::mem::forget(activity);
+}
+
+define_class!(
+    // SAFETY: NSObject has no requirements for subclasses, and there is no Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CrustDelegate"]
+    struct Delegate;
+
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    unsafe impl NSApplicationDelegate for Delegate {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _: &NSNotification) {
+            stay_awake();
+            if let Err(e) = App::start(self.mtm(), self) {
+                ui::inform(self.mtm(), "Crust cannot start.", &e);
+                NSApplication::sharedApplication(self.mtm()).terminate(None);
+            }
+        }
+
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
+            if try_app().is_none_or(|a| a.may_end_all("Quit")) {
+                if let Some(app) = try_app().filter(|a| !a.tabs.borrow().is_empty()) {
+                    app.save_tabs();
+                }
+                NSApplicationTerminateReply::TerminateNow
+            } else {
+                NSApplicationTerminateReply::TerminateCancel
+            }
+        }
+
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn should_handle_reopen(&self, _: &NSApplication, _visible: bool) -> bool {
+            app().show();
+            false
+        }
+
+        #[unsafe(method(applicationDidHide:))]
+        fn did_hide(&self, _: &NSNotification) {
+            if let Some(app) = try_app() {
+                app.view.release_buffers();
+            }
+        }
+
+        #[unsafe(method(applicationWillUnhide:))]
+        fn will_unhide(&self, _: &NSNotification) {
+            if let Some(app) = try_app() {
+                app.view.draw_now();
+            }
+        }
+
+        /// Switching to the app with Command-Tab should bring the window back as well.
+        #[unsafe(method(applicationDidBecomeActive:))]
+        fn did_become_active(&self, _: &NSNotification) {
+            if let Some(app) = try_app()
+                && !app.only_settings.take()
+                && !app.window.isVisible()
+                && app.toggle.get().is_none()
+            {
+                if app.in_background.get() {
+                    // Not a person but the login has brought it to the front.
+                    app.ns_app().hide(None);
+                } else {
+                    app.show();
+                }
+            }
+        }
+
+        #[unsafe(method(applicationDidResignActive:))]
+        fn did_resign_active(&self, _: &NSNotification) {
+            if let Some(app) = try_app() {
+                app.resigned();
+            }
+        }
+
+        #[unsafe(method(applicationSupportsSecureRestorableState:))]
+        fn supports_secure_restorable_state(&self, _: &NSApplication) -> bool {
+            true
+        }
+    }
+
+    unsafe impl NSWindowDelegate for Delegate {
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _: &NSWindow) -> bool {
+            let close = app().may_end_all("Close");
+            if close {
+                app().tabs.borrow_mut().clear();
+                app().save_tabs();
+            }
+            close
+        }
+
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _: &NSNotification) {
+            app().focus_changed(true);
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _: &NSNotification) {
+            app().focus_changed(false);
+        }
+
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn window_did_change_occlusion_state(&self, _: &NSNotification) {
+            app().visibility_changed();
+        }
+
+        #[unsafe(method(windowDidEnterFullScreen:))]
+        fn window_did_enter_full_screen(&self, _: &NSNotification) {
+            app().tab_bar.setNeedsDisplay(true);
+        }
+
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn window_did_exit_full_screen(&self, _: &NSNotification) {
+            app().tab_bar.setNeedsDisplay(true);
+            effects::set_blur(&app().window, app().settings().blur);
+        }
+    }
+
+    impl Delegate {
+        #[unsafe(method(newTab:))]
+        fn new_tab(&self, _: Option<&AnyObject>) {
+            app().new_tab();
+        }
+
+        /// Command-W closes whatever is in front, which can also be the settings window.
+        #[unsafe(method(closeTab:))]
+        fn close_tab(&self, _: Option<&AnyObject>) {
+            let app = app();
+            match app.ns_app().keyWindow() {
+                Some(w) if *w != *app.window => w.performClose(None),
+                _ => app.close_tab_at(app.active.get()),
+            }
+        }
+
+        #[unsafe(method(nextTab:))]
+        fn next_tab(&self, _: Option<&AnyObject>) {
+            app().cycle_tab(1);
+        }
+
+        #[unsafe(method(previousTab:))]
+        fn previous_tab(&self, _: Option<&AnyObject>) {
+            app().cycle_tab(-1);
+        }
+
+        #[unsafe(method(selectTab:))]
+        fn select_tab(&self, item: &NSMenuItem) {
+            app().select_tab(item.tag() as usize);
+        }
+
+        #[unsafe(method(showTerminal:))]
+        fn show_terminal(&self, _: Option<&AnyObject>) {
+            app().show();
+        }
+
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _: Option<&AnyObject>) {
+            app().open_settings();
+        }
+
+        #[unsafe(method(clearBuffer:))]
+        fn clear_buffer(&self, _: Option<&AnyObject>) {
+            if let Some(session) = app().active() {
+                session.clear_scrollback();
+                // The shell redraws its prompt at the top.
+                session.write(&b"\x0c"[..]);
+                app().view.request_frame();
+            }
+        }
+
+        #[unsafe(method(fontBigger:))]
+        fn font_bigger(&self, _: Option<&AnyObject>) {
+            app().zoom_font(Some(1.0));
+        }
+
+        #[unsafe(method(fontSmaller:))]
+        fn font_smaller(&self, _: Option<&AnyObject>) {
+            app().zoom_font(Some(-1.0));
+        }
+
+        #[unsafe(method(fontReset:))]
+        fn font_reset(&self, _: Option<&AnyObject>) {
+            app().zoom_font(None);
+        }
+    }
+);
+
+impl Delegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Delegate> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn menu_item(mtm: MainThreadMarker, title: &str, action: Sel, key: &str) -> Retained<NSMenuItem> {
+    unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(title),
+            Some(action),
+            &NSString::from_str(key),
+        )
+    }
+}
+
+/// Filled as long as a tab waits for the user.
+fn draw_menu_icon(icon: &NSStatusItem, mtm: MainThreadMarker, waiting: bool) {
+    let Some(button) = icon.button(mtm) else {
+        return;
+    };
+    let (symbol, name) = if waiting {
+        (ns_string!("terminal.fill"), "Crust, a tab needs you")
+    } else {
+        (ns_string!("terminal"), "Crust")
+    };
+    let name = NSString::from_str(name);
+    // A symbol without a color of its own, so macOS adapts it to the menu bar.
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(symbol, Some(&name));
+    button.setImage(image.as_deref());
+    button.setToolTip(Some(&name));
+}
+
+/// The title of a tab comes from a program and may contain anything.
+fn shown(label: &str) -> String {
+    signals::readable(label).unwrap_or_else(|| "Crust".into())
+}
+
+fn menu_icon(mtm: MainThreadMarker) -> Retained<NSStatusItem> {
+    let icon = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
+    draw_menu_icon(&icon, mtm, false);
+    let menu = NSMenu::new(mtm);
+    for item in [
+        menu_item(mtm, "Show Crust", sel!(showTerminal:), ""),
+        NSMenuItem::separatorItem(mtm),
+        menu_item(mtm, "Settings…", sel!(openSettings:), ","),
+        NSMenuItem::separatorItem(mtm),
+        menu_item(mtm, "Quit Crust", sel!(terminate:), "q"),
+    ] {
+        menu.addItem(&item);
+    }
+    icon.setMenu(Some(&menu));
+    icon
+}
+
+fn build_menu(mtm: MainThreadMarker) {
+    let item = |title: &str, action: Sel, key: &str| menu_item(mtm, title, action, key);
+    let line = || NSMenuItem::separatorItem(mtm);
+    let bar = NSMenu::new(mtm);
+    let add = |title: &str, items: Vec<Retained<NSMenuItem>>| {
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
+        for i in &items {
+            menu.addItem(i);
+        }
+        let holder = NSMenuItem::new(mtm);
+        holder.setSubmenu(Some(&menu));
+        bar.addItem(&holder);
+        menu
+    };
+
+    let hide_others = item("Hide Others", sel!(hideOtherApplications:), "h");
+    hide_others
+        .setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
+    add(
+        "Crust",
+        vec![
+            item("About Crust", sel!(orderFrontStandardAboutPanel:), ""),
+            line(),
+            item("Settings…", sel!(openSettings:), ","),
+            line(),
+            item("Hide Crust", sel!(hide:), "h"),
+            hide_others,
+            item("Show All", sel!(unhideAllApplications:), ""),
+            line(),
+            item("Quit Crust", sel!(terminate:), "q"),
+        ],
+    );
+    add(
+        "Shell",
+        vec![
+            item("New Tab", sel!(newTab:), "t"),
+            item("Close Tab", sel!(closeTab:), "w"),
+        ],
+    );
+    add(
+        "Edit",
+        vec![
+            item("Copy", sel!(copy:), "c"),
+            item("Paste", sel!(paste:), "v"),
+            item("Select All", sel!(selectAll:), "a"),
+            line(),
+            item("Clear Buffer", sel!(clearBuffer:), "k"),
+        ],
+    );
+    let full_screen = item("Enter Full Screen", sel!(toggleFullScreen:), "f");
+    full_screen.setKeyEquivalentModifierMask(
+        NSEventModifierFlags::Command | NSEventModifierFlags::Control,
+    );
+    add(
+        "View",
+        vec![
+            item("Bigger", sel!(fontBigger:), "+"),
+            item("Smaller", sel!(fontSmaller:), "-"),
+            item("Default Size", sel!(fontReset:), "0"),
+            line(),
+            full_screen,
+        ],
+    );
+    // The function key characters AppKit uses for the arrow keys. Without Shift they jump by words.
+    let with_shift = |title: &str, action: Sel, key: &str| {
+        let item = item(title, action, key);
+        item.setKeyEquivalentModifierMask(
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+        );
+        item
+    };
+    let mut items = vec![
+        item("Minimize", sel!(performMiniaturize:), "m"),
+        item("Zoom", sel!(performZoom:), ""),
+        line(),
+        with_shift("Previous Tab", sel!(previousTab:), "\u{f702}"),
+        with_shift("Next Tab", sel!(nextTab:), "\u{f703}"),
+        line(),
+    ];
+    for i in 1..=9 {
+        let tab = item(&format!("Tab {i}"), sel!(selectTab:), &i.to_string());
+        tab.setTag(i - 1);
+        items.push(tab);
+    }
+    let window_menu = add("Window", items);
+
+    let ns_app = NSApplication::sharedApplication(mtm);
+    ns_app.setMainMenu(Some(&bar));
+    ns_app.setWindowsMenu(Some(&window_menu));
+}

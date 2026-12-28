@@ -1,0 +1,665 @@
+//! Finds web addresses and files in the text on screen, and opens them.
+//!
+//! What a program prints can come from anywhere, so a click must never run anything. Only web and
+//! mail addresses go to the system as they are. Files open as documents, and everything that is
+//! neither text nor a picture is merely shown in the Finder.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Read;
+use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::term::Term;
+use alacritty_terminal::term::cell::Flags;
+use dispatch2::DispatchQueue;
+use objc2_app_kit::{NSWorkspace, NSWorkspaceOpenConfiguration};
+use objc2_foundation::{NSArray, NSBundle, NSString, NSURL};
+use objc2_uniform_type_identifiers::{
+    UTType, UTTypeAudiovisualContent, UTTypeImage, UTTypeInternetLocation, UTTypePDF,
+    UTTypePlainText, UTTypeSourceCode,
+};
+
+/// Rows of a wrapped line to look at in each direction.
+const ROWS: i32 = 20;
+/// Places on each side where a file name may begin or end.
+const EDGES: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Web(String),
+    File(PathBuf, Option<Position>),
+}
+
+/// Line and column in a file, counted from one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Position {
+    pub line: u32,
+    pub column: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub target: Target,
+    /// First and last cell.
+    pub start: Point,
+    pub end: Point,
+    text: Vec<char>,
+}
+
+impl Link {
+    /// Whether the terminal still shows the text the link was found in.
+    pub fn is_current<T>(&self, term: &Term<T>) -> bool {
+        self.start.line >= term.topmost_line()
+            && self.end.line <= term.bottommost_line()
+            && self.start.column.max(self.end.column) <= term.last_column()
+            && read(term, self.start, self.end).0 == self.text
+    }
+}
+
+/// The text around a cell, copied so that the terminal does not have to wait for the disk.
+pub struct Excerpt {
+    text: Vec<char>,
+    points: Vec<Point>,
+    at: usize,
+    /// Address a program has attached to the text itself (OSC 8), and which part has it.
+    attached: Option<(String, Range<usize>)>,
+}
+
+impl Excerpt {
+    pub fn new<T>(term: &Term<T>, at: Point) -> Option<Excerpt> {
+        let mut start = term.line_search_left(at);
+        let mut end = term.line_search_right(at);
+        start.line = start.line.max(at.line - ROWS);
+        end.line = end.line.min(at.line + ROWS);
+        let (text, points) = read(term, start, end);
+        // The second half of a wide character belongs to the first.
+        let at = points.partition_point(|p| *p <= at).checked_sub(1)?;
+
+        let address = |i: usize| term.grid()[points[i]].hyperlink();
+        let attached = address(at).map(|link| {
+            let same = |i: &usize| address(*i).as_ref() == Some(&link);
+            let first = (0..=at).rev().take_while(same).last().unwrap_or(at);
+            let last = (at..text.len()).take_while(same).last().unwrap_or(at);
+            (link.uri().to_string(), first..last + 1)
+        });
+        Some(Excerpt {
+            text,
+            points,
+            at,
+            attached,
+        })
+    }
+
+    /// The link at the cell. File names count from the given directories.
+    pub fn link(self, directories: &[PathBuf]) -> Option<Link> {
+        let exists = |name: &str| find_file(name, directories);
+        let (target, range) = match self.attached {
+            Some((address, range)) => (address_target(&address)?, range),
+            None => find(&self.text, self.at, &exists)?,
+        };
+        Some(Link {
+            target,
+            start: self.points[range.start],
+            end: self.points[range.end - 1],
+            text: self.text[range].to_vec(),
+        })
+    }
+}
+
+fn read<T>(term: &Term<T>, start: Point, end: Point) -> (Vec<char>, Vec<Point>) {
+    let (mut text, mut points) = (Vec::new(), Vec::new());
+    for line in start.line.0..=end.line.0 {
+        let row = &term.grid()[Line(line)];
+        for column in 0..term.columns() {
+            let point = Point::new(Line(line), Column(column));
+            let cell = &row[Column(column)];
+            let spacer = Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
+            if point >= start && point <= end && !cell.flags.intersects(spacer) {
+                text.push(cell.c);
+                points.push(point);
+            }
+        }
+    }
+    (text, points)
+}
+
+type Found = (Target, Range<usize>);
+
+fn find(text: &[char], at: usize, exists: &dyn Fn(&str) -> Option<PathBuf>) -> Option<Found> {
+    if let Some(range) = find_address(text, at) {
+        let address: String = text[range.clone()].iter().collect();
+        return Some((address_target(&address)?, range));
+    }
+    find_path(text, at, exists).or_else(|| {
+        // The pointer may be on the line number behind the name.
+        let is_position = |c: char| c.is_ascii_digit() || ":,()".contains(c);
+        let before = text[..=at].iter().rposition(|c| !is_position(*c))?;
+        let found = find_path(text, before, exists)?;
+        found.1.contains(&at).then_some(found)
+    })
+}
+
+const SCHEMES: [&str; 4] = ["https://", "http://", "mailto:", "file://"];
+
+fn find_address(text: &[char], at: usize) -> Option<Range<usize>> {
+    let allowed = |c: &char| {
+        !c.is_whitespace() && !c.is_control() && !"<>\"'`|\\^".contains(*c) && !is_frame(*c)
+    };
+    let first = text[..=at].iter().rposition(|c| !allowed(c));
+    let first = first.map_or(0, |i| i + 1);
+    let start = (first..=at).find(|&i| {
+        let rest = &text[i..];
+        let begins = |scheme: &&str| {
+            rest.len() > scheme.len()
+                && scheme
+                    .chars()
+                    .zip(rest)
+                    .all(|(a, b)| a == b.to_ascii_lowercase())
+        };
+        (i == 0 || !text[i - 1].is_alphanumeric()) && SCHEMES.iter().any(begins)
+    })?;
+
+    // Brackets are fine as long as they were opened inside of the address.
+    let (mut open, mut end) = (Vec::new(), start);
+    for c in text[start..].iter().take_while(|c| allowed(c)) {
+        match c {
+            '(' => open.push(')'),
+            '[' => open.push(']'),
+            '{' => open.push('}'),
+            ')' | ']' | '}' if open.pop() != Some(*c) => break,
+            _ => {}
+        }
+        end += 1;
+    }
+    while ".,;:!?*…".contains(text[end - 1]) {
+        end -= 1;
+    }
+    // There has to be a name behind the scheme.
+    let scheme = text[start..end].iter().position(|c| *c == ':')?;
+    let named = text[start + scheme..end]
+        .iter()
+        .any(|c| c.is_alphanumeric());
+    (at < end && named).then_some(start..end)
+}
+
+/// Lines and corners programs draw their frames with.
+fn is_frame(c: char) -> bool {
+    ('\u{2500}'..='\u{259f}').contains(&c)
+}
+
+/// What an address leads to. Anything but the web, mail and files on this Mac is ignored, because
+/// other schemes make apps do things.
+fn address_target(address: &str) -> Option<Target> {
+    let scheme = address.split(':').next()?.to_ascii_lowercase();
+    match scheme.as_str() {
+        "http" | "https" | "mailto" if !address.chars().any(char::is_control) => {
+            Some(Target::Web(address.to_string()))
+        }
+        "file" => {
+            let url = NSURL::URLWithString(&NSString::from_str(address))?;
+            let host = url.host().map(|h| h.to_string()).unwrap_or_default();
+            // Over ssh the same path would be a different file.
+            let local = host.is_empty() || host == "localhost" || is_this_mac(&host);
+            let path = PathBuf::from(url.path()?.to_string());
+            (local && path.exists()).then_some(Target::File(path, None))
+        }
+        _ => None,
+    }
+}
+
+fn is_this_mac(host: &str) -> bool {
+    let mut name = [0u8; 256];
+    // SAFETY: The last byte stays zero.
+    unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
+    let name = name.split(|b| *b == 0).next().unwrap_or_default();
+    let short = |s: &str| s.trim_end_matches(".local").to_ascii_lowercase();
+    !name.is_empty() && short(host) == short(&String::from_utf8_lossy(name))
+}
+
+/// Finds the longest name around the cell that belongs to a file. Names may contain spaces and
+/// brackets, so only the disk can tell where one ends.
+fn find_path(text: &[char], at: usize, exists: &dyn Fn(&str) -> Option<PathBuf>) -> Option<Found> {
+    let edge = |c: char| c.is_whitespace() || is_frame(c) || "\"'`()[]{}<>,;:=|*@".contains(c);
+    let starts = (0..=at)
+        .rev()
+        .filter(|&i| !text[i].is_whitespace() && (i == 0 || edge(text[i - 1])));
+    let ends = (at + 1..=text.len()).filter(|&i| {
+        let last = |i: usize| i == text.len() || edge(text[i]);
+        !text[i - 1].is_whitespace() && (last(i) || text[i] == '.' && last(i + 1))
+    });
+    let ends: Vec<usize> = ends.take(EDGES).collect();
+    let mut ranges: Vec<Range<usize>> = starts
+        .take(EDGES)
+        .flat_map(|start| ends.iter().map(move |end| start..*end))
+        .collect();
+    ranges.sort_by_key(|r| std::cmp::Reverse(r.len()));
+
+    ranges.into_iter().find_map(|range| {
+        let name: String = text[range.clone()].iter().collect();
+        // A lone dot or slash is hardly ever meant as a file.
+        let path = name
+            .contains(char::is_alphanumeric)
+            .then(|| exists(&name))??;
+        let (position, length) = position(&text[range.end..]);
+        Some((
+            Target::File(path, position),
+            range.start..range.end + length,
+        ))
+    })
+}
+
+/// Reads the line number behind a file name, in the ways compilers write it: `:12`, `:12:5`,
+/// `(12,5)` and `", line 12`. Also returns how much of the text belongs to the link.
+fn position(text: &[char]) -> (Option<Position>, usize) {
+    let number = |from: usize| -> Option<(u32, usize)> {
+        let digits = text.get(from..)?.iter().take_while(|c| c.is_ascii_digit());
+        let digits: String = digits.collect();
+        Some((digits.parse().ok().filter(|n| *n > 0)?, from + digits.len()))
+    };
+    let pair = |from: usize, between: char| {
+        let (line, end) = number(from)?;
+        let column = (text.get(end) == Some(&between))
+            .then(|| number(end + 1))
+            .flatten();
+        let end = column.map_or(end, |c| c.1);
+        let column = column.map(|c| c.0);
+        Some((Position { line, column }, end))
+    };
+    let python: Vec<char> = "\", line ".chars().collect();
+    let found = match text.first() {
+        Some(':') => pair(1, ':'),
+        Some('(') => pair(1, ',')
+            .filter(|(_, end)| text.get(*end) == Some(&')'))
+            .map(|(p, end)| (p, end + 1)),
+        Some('"') if text.starts_with(&python) => pair(python.len(), ':').map(|(p, _)| (p, 0)),
+        _ => None,
+    };
+    match found {
+        Some((position, end)) => (Some(position), end),
+        None => (None, 0),
+    }
+}
+
+fn find_file(name: &str, directories: &[PathBuf]) -> Option<PathBuf> {
+    let look = |name: &str| {
+        if let Some(rest) = name.strip_prefix('~') {
+            let home = PathBuf::from(std::env::var_os("HOME")?);
+            let path = match rest.strip_prefix('/') {
+                Some(rest) => home.join(rest),
+                None => return None,
+            };
+            return path.exists().then_some(path);
+        }
+        if name.starts_with('/') {
+            return Path::new(name).exists().then(|| name.into());
+        }
+        let mut paths = directories.iter().map(|d| d.join(name));
+        paths.find(|p| p.exists())
+    };
+    look(name)
+        // The way a shell writes spaces.
+        .or_else(|| name.contains('\\').then(|| look(&name.replace('\\', "")))?)
+        // The way git writes the two sides of a change.
+        .or_else(|| look(name.strip_prefix("a/").or(name.strip_prefix("b/"))?))
+}
+
+pub fn open(target: &Target) {
+    let workspace = NSWorkspace::sharedWorkspace();
+    match target {
+        Target::Web(address) => {
+            if let Some(url) = NSURL::URLWithString(&NSString::from_str(address)) {
+                workspace.openURL(&url);
+            }
+        }
+        Target::File(path, position) => {
+            // A link leads to what it points to, whatever its own name looks like.
+            let path = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let url = file_url(&path);
+            match way(&path) {
+                Way::Open => {
+                    workspace.openURL(&url);
+                }
+                Way::Show => {
+                    workspace.activateFileViewerSelectingURLs(&NSArray::from_slice(&[&*url]));
+                }
+                Way::Edit => edit(&path, *position),
+            }
+        }
+    }
+}
+
+fn file_url(path: &Path) -> objc2::rc::Retained<NSURL> {
+    NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Way {
+    /// With the app the system has for it.
+    Open,
+    /// As text, in an editor.
+    Edit,
+    /// In the Finder, without opening it.
+    Show,
+}
+
+fn way(path: &Path) -> Way {
+    let is_package = NSWorkspace::sharedWorkspace()
+        .isFilePackageAtPath(&NSString::from_str(&path.to_string_lossy()));
+    if path.is_dir() {
+        return if is_package { Way::Show } else { Way::Open };
+    }
+    let extension = path.extension().and_then(OsStr::to_str).unwrap_or_default();
+    let kind = UTType::typeWithFilenameExtension(&NSString::from_str(extension));
+    let is = |other: &UTType| kind.as_ref().is_some_and(|k| k.conformsToType(other));
+    // SAFETY: Constants of the system.
+    let (shortcut, pictures) = unsafe {
+        (
+            UTTypeInternetLocation,
+            [UTTypeImage, UTTypePDF, UTTypeAudiovisualContent],
+        )
+    };
+    if is(shortcut) {
+        // These are text as well, but opening one follows it to wherever it leads.
+        Way::Show
+    } else if pictures.into_iter().any(is) {
+        Way::Open
+    } else if is_text(path) {
+        Way::Edit
+    } else {
+        Way::Show
+    }
+}
+
+fn is_text(path: &Path) -> bool {
+    // Reading from a pipe or a device could take forever.
+    if !path.is_file() {
+        return false;
+    }
+    let mut start = Vec::new();
+    let file = fs::File::open(path);
+    file.and_then(|f| f.take(8192).read_to_end(&mut start))
+        .is_ok()
+        && !start.contains(&0)
+}
+
+/// Opens a file in the app that belongs to it, if that is an editor. For scripts it can also be a
+/// terminal that would run them. Those apps do not claim to open plain text, which tells them
+/// apart.
+fn edit(path: &Path, position: Option<Position>) {
+    let workspace = NSWorkspace::sharedWorkspace();
+    let url = file_url(path);
+    // SAFETY: Constants of the system.
+    let (plain, source) = unsafe { (UTTypePlainText, UTTypeSourceCode) };
+    let editors = workspace.URLsForApplicationsToOpenContentType(plain);
+    let app = workspace
+        .URLForApplicationToOpenURL(&url)
+        .filter(|app| editors.iter().any(|e| e.path() == app.path()))
+        // Only compilers and the like name lines, so this is source code.
+        .or_else(|| {
+            position?;
+            workspace.URLForApplicationToOpenContentType(source)
+        })
+        .or_else(|| workspace.URLForApplicationToOpenContentType(plain));
+    let Some(app) = app else {
+        workspace.activateFileViewerSelectingURLs(&NSArray::from_slice(&[&*url]));
+        return;
+    };
+    let id = NSBundle::bundleWithURL(&app).and_then(|b| b.bundleIdentifier());
+    let place = app.path().map(|p| PathBuf::from(p.to_string()));
+    let jump = position
+        .zip(id)
+        .zip(place)
+        .and_then(|((position, id), app)| jump(&id.to_string(), &app, path, position));
+    let Some(mut command) = jump else {
+        return open_with(&url, &app);
+    };
+    let (path, app) = (path.to_path_buf(), app.path().map(|p| p.to_string()));
+    std::thread::spawn(move || {
+        if command.status().is_ok_and(|s| s.success()) {
+            return;
+        }
+        // Better at the wrong line than not at all.
+        DispatchQueue::main().exec_async(move || {
+            if let Some(app) = app {
+                open_with(&file_url(&path), &file_url(Path::new(&app)));
+            }
+        });
+    });
+}
+
+fn open_with(url: &NSURL, app: &NSURL) {
+    NSWorkspace::sharedWorkspace().openURLs_withApplicationAtURL_configuration_completionHandler(
+        &NSArray::from_slice(&[url]),
+        app,
+        &NSWorkspaceOpenConfiguration::configuration(),
+        None,
+    );
+}
+
+/// The system has no way to name a line, so every editor needs its own.
+fn jump(id: &str, app: &Path, file: &Path, position: Position) -> Option<Command> {
+    let Position { line, column } = position;
+    let column = column.unwrap_or(1);
+    let mut joined = file.as_os_str().to_os_string();
+    joined.push(format!(":{line}:{column}"));
+
+    let tool = |path: &str| {
+        app.join(path)
+            .exists()
+            .then(|| Command::new(app.join(path)))
+    };
+    if id == "com.apple.dt.Xcode" {
+        let mut xed = tool("Contents/Developer/usr/bin/xed")?;
+        // Otherwise it refuses to work where the command line tools are the selected ones.
+        xed.env("DEVELOPER_DIR", app.join("Contents/Developer"));
+        xed.arg("--line").arg(line.to_string()).arg(file);
+        Some(xed)
+    } else if id.starts_with("com.jetbrains.") || id == "com.google.android.studio" {
+        let mut open = Command::new("/usr/bin/open");
+        open.arg("-na").arg(app).arg("--args");
+        open.args(["--line", &line.to_string(), "--column", &column.to_string()]);
+        open.arg(file);
+        Some(open)
+    } else if id.starts_with("dev.zed.") {
+        let mut zed = tool("Contents/MacOS/cli")?;
+        zed.arg(joined);
+        Some(zed)
+    } else if id.starts_with("com.sublimetext.") {
+        let mut sublime = tool("Contents/SharedSupport/bin/subl")?;
+        sublime.arg(joined);
+        Some(sublime)
+    } else {
+        // Visual Studio Code and everything built on it bring their command along.
+        let tools = fs::read_dir(app.join("Contents/Resources/app/bin")).ok()?;
+        let tools = tools.flatten().map(|entry| entry.path());
+        let mut code = Command::new(tools.into_iter().find(|t| {
+            let name = t.file_name().unwrap_or_default().as_bytes();
+            t.is_file() && !name.ends_with(b"tunnel")
+        })?);
+        code.arg("--goto").arg(joined);
+        Some(code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Place = Option<(u32, Option<u32>)>;
+
+    /// Looks at the character marked by a caret in the second line.
+    fn at(lines: &str) -> Option<(String, Target)> {
+        let (text, marker) = lines.split_once('\n').unwrap();
+        let text: Vec<char> = text.chars().collect();
+        let known = ["src/app.rs", "/a b/c (1).txt", "Makefile", "x.py", "notes."];
+        let exists = |name: &str| known.contains(&name).then(|| PathBuf::from(name));
+        let (target, range) = find(&text, marker.find('^').unwrap(), &exists)?;
+        Some((text[range].iter().collect(), target))
+    }
+
+    fn web(lines: &str) -> Option<String> {
+        let (text, target) = at(lines)?;
+        assert_eq!(target, Target::Web(text.clone()));
+        Some(text)
+    }
+
+    fn file(lines: &str) -> Option<(String, String, Place)> {
+        match at(lines)? {
+            (text, Target::File(path, position)) => {
+                let position = position.map(|p| (p.line, p.column));
+                Some((text, path.to_string_lossy().into_owned(), position))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn addresses_end_where_a_reader_would_end_them() {
+        let web = |s| web(s).unwrap();
+        assert_eq!(
+            web("see https://a.de/b?c=d#e.\n        ^"),
+            "https://a.de/b?c=d#e"
+        );
+        assert_eq!(web("(http://localhost:3000)\n ^"), "http://localhost:3000");
+        assert_eq!(web("https://a.de/x_(y), z\n^"), "https://a.de/x_(y)");
+        assert_eq!(web("[a](https://a.de/b) c\n        ^"), "https://a.de/b");
+        assert_eq!(web("[https://a.de](https://a.de)\n  ^"), "https://a.de");
+        assert_eq!(web("│https://a.de/ä│\n   ^"), "https://a.de/ä");
+        assert_eq!(web("'HTTPS://a.de','x'\n   ^"), "HTTPS://a.de");
+        assert_eq!(web("mailto:a@b.de!\n^"), "mailto:a@b.de");
+        let nested = "https://web.archive.org/web/2020/https://a.de/";
+        assert_eq!(web(&format!("{nested}\n{:40}^", "")), nested);
+    }
+
+    #[test]
+    fn other_text_is_no_address() {
+        assert_eq!(at("see https://a.de now\n ^"), None);
+        assert_eq!(at("see https://a.de now\n                 ^"), None);
+        assert_eq!(at("https:// and more\n  ^"), None);
+        assert_eq!(at("ssh://a.de javascript:x\n  ^"), None);
+        assert_eq!(at("https://a.de.\n            ^"), None);
+    }
+
+    #[test]
+    fn schemes_that_start_apps_are_ignored() {
+        assert_eq!(address_target("x-apple.systempreferences:com.apple"), None);
+        assert_eq!(address_target("ssh://a.de"), None);
+        assert_eq!(address_target("file://elsewhere/usr/bin"), None);
+        assert_eq!(address_target("file:///no/such/file"), None);
+        let bin = Some(Target::File("/usr/bin".into(), None));
+        assert_eq!(address_target("file:///usr/b%69n"), bin);
+        assert_eq!(address_target("file://localhost/usr/bin"), bin);
+    }
+
+    #[test]
+    fn files_with_line_numbers() {
+        let app = |text: &str, position| Some((text.into(), "src/app.rs".into(), position));
+        assert_eq!(file("in src/app.rs.\n     ^"), app("src/app.rs", None));
+        assert_eq!(
+            file("  --> src/app.rs:12:5\n         ^"),
+            app("src/app.rs:12:5", Some((12, Some(5))))
+        );
+        assert_eq!(
+            file("  --> src/app.rs:12:5\n                   ^"),
+            app("src/app.rs:12:5", Some((12, Some(5))))
+        );
+        assert_eq!(
+            file("src/app.rs:7:let x = 1;\n^"),
+            app("src/app.rs:7", Some((7, None)))
+        );
+        assert_eq!(
+            file("src/app.rs(3,14): error\n^"),
+            app("src/app.rs(3,14)", Some((3, Some(14))))
+        );
+        assert_eq!(
+            file("  File \"x.py\", line 9, in y\n        ^"),
+            Some(("x.py".into(), "x.py".into(), Some((9, None))))
+        );
+        assert_eq!(file("src/app.rs:0\n^"), app("src/app.rs", None));
+    }
+
+    #[test]
+    fn file_names_may_contain_spaces_and_brackets() {
+        let long = "/a b/c (1).txt";
+        let found = Some((long.to_string(), long.to_string(), None));
+        assert_eq!(file(&format!("open {long} now\n         ^")), found);
+        assert_eq!(file(&format!("open '{long}'\n             ^")), found);
+        assert_eq!(file("make Makefile\n ^"), None);
+        assert_eq!(file("a 12:30 b\n   ^"), None);
+    }
+
+    #[test]
+    fn file_names_count_from_the_directory() {
+        let here = [PathBuf::from("/usr"), PathBuf::from("/System")];
+        let find = |name: &str| find_file(name, &here);
+        assert_eq!(find("bin/env"), Some("/usr/bin/env".into()));
+        assert_eq!(find("b/bin/env"), Some("/usr/bin/env".into()));
+        assert_eq!(find("Library/Fonts"), Some("/System/Library/Fonts".into()));
+        assert_eq!(find("/bin"), Some("/bin".into()));
+        assert_eq!(
+            find("/Library/Application\\ Support"),
+            Some("/Library/Application Support".into())
+        );
+        assert_eq!(find("nothing"), None);
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        assert_eq!(find("~/Library"), Some(home.join("Library")));
+    }
+
+    #[test]
+    fn nothing_gets_started() {
+        let folder = std::env::temp_dir().join(format!("crust-links-{}", std::process::id()));
+        fs::create_dir_all(folder.join("Evil.app/Contents")).unwrap();
+        let way = |name: &str, content: &[u8]| {
+            fs::write(folder.join(name), content).unwrap();
+            super::way(&folder.join(name))
+        };
+        assert_eq!(way("a.rs", b"fn main() {}"), Way::Edit);
+        assert_eq!(way("run.command", b"#!/bin/sh\n"), Way::Edit);
+        assert_eq!(way("Makefile", b""), Way::Edit);
+        assert_eq!(way("a.png", b"\x89PNG\0"), Way::Open);
+        assert_eq!(way("a.inetloc", b"<plist>"), Way::Show);
+        assert_eq!(way("a.webloc", b"<plist>"), Way::Show);
+        assert_eq!(way("a.dmg", b"\0\0"), Way::Show);
+        assert_eq!(way("program", b"\xcf\xfa\xed\xfe\0"), Way::Show);
+        assert_eq!(super::way(&folder), Way::Open);
+        assert_eq!(super::way(&folder.join("Evil.app")), Way::Show);
+        assert_eq!(super::way(Path::new("/dev/null")), Way::Show);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn editors_are_told_the_line() {
+        let position = Position {
+            line: 12,
+            column: None,
+        };
+        let app = Path::new("/Applications/IDEA.app");
+        let command = jump(
+            "com.jetbrains.intellij",
+            app,
+            Path::new("/a b.rs"),
+            position,
+        )
+        .unwrap();
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(
+            args,
+            [
+                "-na",
+                "/Applications/IDEA.app",
+                "--args",
+                "--line",
+                "12",
+                "--column",
+                "1",
+                "/a b.rs"
+            ]
+        );
+        assert!(jump("com.apple.TextEdit", app, Path::new("/a"), position).is_none());
+    }
+}

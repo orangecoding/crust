@@ -1,0 +1,42 @@
+[package]
+name = "crust"
+version = "1.2.0"
+edition = "2024"
+description = "A small native terminal for macOS"
+repository = "https://github.com/orangecoding/crust"
+license-file = "LICENSE"
+publish = false
+
+[dependencies]
+alacritty_terminal = "0.26"
+block2 = "0.6"
+dispatch2 = "0.3"
+libc = "0.2"
+memchr = "2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["objc2-uniform-type-identifiers"] }
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-text = "0.3"
+objc2-foundation = "0.3"
+objc2-io-surface = "0.3"
+objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
+objc2-quartz-core = "0.3"
+objc2-service-management = "0.3"
+objc2-uniform-type-identifiers = "0.3"
+objc2-user-notifications = "0.3"
+polling = "3"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Runs the app itself, which needs the main thread.
+[[test]]
+name = "ui"
+harness = false

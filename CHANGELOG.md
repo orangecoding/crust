@@ -15,7 +15,7 @@ What is new in Crust, latest version first. The downloads are on the [releases p
 
 - The About window says who made Crust.
 
-## 1.2.0 (2026-12-28)
+## 1.2.0 (2026-12-26)
 
 The first public version.
 

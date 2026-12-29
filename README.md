@@ -287,6 +287,14 @@ CRUST_UI_TEST=/tmp/crust-shots cargo test --test ui
 
 Raise the version in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, write down in [CHANGELOG.md](CHANGELOG.md) what is new, and push to master. GitHub then runs the tests, builds the app and publishes it with the zip. Pushes without a higher version do nothing.
 
+Sometimes GitHub has no Mac to spare and gives up after 15 minutes. Then the same can be done from your own one, with the [GitHub CLI](https://cli.github.com) and after the push:
+
+```sh
+./scripts/release.sh
+```
+
+It builds the last commit, asks before it publishes anything and calls off the run on GitHub if that is still waiting. With `--dry-run` it only builds the zip.
+
 Terminal emulation comes from [alacritty_terminal](https://crates.io/crates/alacritty_terminal).
 
 ## License

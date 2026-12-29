@@ -6,6 +6,8 @@
 //! Settings go to a separate preferences domain and are removed at the end. The shell reads its
 //! configuration from an empty folder, so the commands typed here stay out of your history.
 
+mod standin;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -16,8 +18,10 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::TermMode;
 use crust::app::{app, try_app};
 use crust::config::Animation;
+use crust::home::{Failure, State};
 use crust::hotkey::Hotkey;
 use crust::limits::Assistant;
+use crust::settings::Page;
 use crust::syntax::Kind;
 use crust::talk::{Notice, Phase};
 use crust::updates::Update;
@@ -28,14 +32,18 @@ use objc2::runtime::{AnyObject, Bool, Imp, ProtocolObject, Sel};
 use objc2::{AnyThread, ClassType, DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::*;
 use objc2_foundation::*;
+use standin::{StandIn, TOKEN};
 
 const T: u16 = 17;
 const W: u16 = 13;
 const RETURN: u16 = 36;
 const ESCAPE: u16 = 53;
+const H: u16 = 4;
 const C: u16 = 8;
 const K: u16 = 40;
 const N: u16 = 45;
+const UP: u16 = 126;
+const DOWN: u16 = 125;
 
 fn main() {
     let mut arguments = std::env::args();
@@ -109,6 +117,7 @@ fn main() {
         let preferences = format!("{home}/Library/Preferences/{name}.plist");
         main_do(|| {
             restore_clipboard(&saved);
+            app().vault().remove();
             let domain = NSProcessInfo::processInfo().processName();
             NSUserDefaults::standardUserDefaults().removePersistentDomainForName(&domain);
         });
@@ -253,6 +262,19 @@ fn find(window: &NSWindow, class_name: &str) -> Option<Retained<NSView>> {
 }
 
 /// Everything inside of it.
+/// The visible window with this text somewhere, such as a popover.
+fn window_with(text: &str) -> Option<Retained<NSWindow>> {
+    let has_text = |w: &NSWindow| {
+        let views = w.contentView().map(|v| all_views(&v)).unwrap_or_default();
+        let mut fields = views
+            .into_iter()
+            .filter_map(|v| v.downcast::<NSTextField>().ok());
+        fields.any(|f| f.stringValue().to_string().contains(text))
+    };
+    let windows = NSApplication::sharedApplication(mtm()).windows();
+    windows.iter().find(|w| w.isVisible() && has_text(w))
+}
+
 fn all_views(view: &NSView) -> Vec<Retained<NSView>> {
     let below = view.subviews();
     below
@@ -379,6 +401,25 @@ fn asked() -> String {
     let all = std::fs::read_to_string(format!("{folder}/asked")).unwrap_or_default();
     let mut questions = all.rsplit("\n====\n");
     questions.nth(1).unwrap_or_default().into()
+}
+
+/// The line for Home Assistant, what is in its field, and what was said in the selected tab.
+fn home_line() -> Retained<NSView> {
+    part("CrustHomeLine")
+}
+
+fn sentence() -> Option<String> {
+    app().home_line().chat(|chat| chat.draft.clone())
+}
+
+fn turns() -> Vec<(String, String)> {
+    let all = app().home_line().chat(|chat| {
+        let turns = chat.turns.iter();
+        turns
+            .map(|t| (t.sentence.clone(), t.answer.clone()))
+            .collect()
+    });
+    all.unwrap_or_default()
 }
 
 /// Types into the field that has the keyboard.
@@ -1357,6 +1398,288 @@ fn script(folder: &std::path::Path) {
     });
     main_do(|| app().change(|s| s.ask = true));
 
+    println!("home assistant");
+    let server = StandIn::start();
+    let address = server.address();
+    let ns_app = || NSApplication::sharedApplication(mtm());
+    main_do(|| command(H, "h"));
+    wait("without Home Assistant, Command-H hides Crust", || {
+        ns_app().isHidden()
+    });
+    main_do(|| app().show());
+    wait("and back", || {
+        main_window().isKeyWindow() && main_window().alphaValue() == 1.0
+    });
+    main_do(|| app().set_home_server(&address));
+    main_do(|| app().set_home_token("wrong"));
+    wait("a wrong token is noticed", || {
+        app().home_state() == State::Bad(Failure::Refused)
+    });
+    main_do(|| app().set_home_token(TOKEN));
+    let is_good = || app().home_state() == State::Good;
+    wait("the right one is accepted", is_good);
+
+    main_do(|| app().open_settings(Some(Page::Home)));
+    wait("the settings have a tab for it", || {
+        settings().is_some_and(|w| w.isKeyWindow() && w.title().to_string() == "Home Assistant")
+    });
+    let is_saved = || {
+        let field: Retained<NSTextField> = control(sel!(homeTokenChanged:));
+        let shown = field.stringValue().to_string();
+        assert_eq!(shown, "·".repeat(16), "never the token itself");
+        app().settings().home_token && app().vault().read().as_deref() == Some(TOKEN)
+    };
+    main_do(|| {
+        let token: Retained<NSTextField> = control(sel!(homeTokenChanged:));
+        settings().unwrap().makeFirstResponder(Some(&token));
+        settings().unwrap().makeFirstResponder(None);
+    });
+    assert!(main_do(is_saved), "looking at the token does not change it");
+    main_do(|| app().set_home_token(""));
+    main_do(|| {
+        let token: Retained<NSTextField> = control(sel!(homeTokenChanged:));
+        settings().unwrap().makeFirstResponder(Some(&token));
+        let editor = settings().unwrap().firstResponder().unwrap();
+        let none = NSRange::new(NSNotFound as usize, 0);
+        let editor = editor.downcast::<NSTextView>().unwrap();
+        unsafe { editor.insertText_replacementRange(&NSString::from_str(TOKEN), none) };
+    });
+    wait("a pasted token is tried immediately", is_good);
+    assert!(main_do(is_saved), "and saved");
+    let enter = |text: &str| {
+        let field: Retained<NSTextField> = control(sel!(homeServerChanged:));
+        field.setStringValue(&NSString::from_str(text));
+        unsafe { field.sendAction_to(field.action(), field.target().as_deref()) };
+        field.stringValue().to_string()
+    };
+    assert_eq!(main_do(|| enter("ha local")), "ha local");
+    assert_eq!(main_do(|| app().home_state()), State::NoAddress);
+    assert_eq!(main_do(|| app().settings().home_server.clone()), address);
+    let typed = format!("{address}/lovelace/0");
+    assert_eq!(main_do(|| enter(&typed)), address);
+    wait("connected again", is_good);
+    main_do(|| unsafe { control::<NSButton>(sel!(createToken:)).performClick(None) });
+    let opened = OPENED.lock().unwrap().last().cloned();
+    assert_eq!(opened, Some(format!("{address}/profile/security")));
+    pause(300);
+    main_do(|| {
+        let whole = unsafe { settings().unwrap().contentView().unwrap().superview() };
+        save(&whole.unwrap(), folder, "home-5");
+    });
+    main_do(|| {
+        let all = controls()
+            .into_iter()
+            .filter_map(|v| v.downcast::<NSButton>().ok());
+        let help: Vec<_> = all
+            .filter(|b| b.action() == Some(sel!(explainHome:)))
+            .collect();
+        let [text, mark] = &help[..] else {
+            panic!("a text and a question mark")
+        };
+        assert_eq!(text.title().to_string(), "How to configure");
+        let page = unsafe { mark.superview() }.unwrap().bounds().size;
+        let (text_at, at) = (text.frame(), mark.frame());
+        assert!(at.max().x > page.width - 30.0 && at.max().y > page.height - 20.0);
+        assert!(text_at.max().x <= at.origin.x, "the text is next to it");
+        unsafe { text.performClick(None) };
+    });
+    let help = || window_with("Set as preferred");
+    wait("the question mark explains what it needs", || {
+        help().is_some()
+    });
+    let pages = [
+        (sel!(openAssistants:), "assistants"),
+        (sel!(openExposed:), "expose?assistants=conversation"),
+    ];
+    for (action, page) in pages {
+        main_do(|| {
+            let views = all_views(&help().unwrap().contentView().unwrap());
+            let mut buttons = views
+                .into_iter()
+                .filter_map(|v| v.downcast::<NSButton>().ok());
+            let button = buttons.find(|b| b.action() == Some(action)).unwrap();
+            unsafe { button.performClick(None) };
+        });
+        let opened = OPENED.lock().unwrap().last().cloned();
+        let wanted = format!("{address}/config/voice-assistants/{page}");
+        assert_eq!(opened, Some(wanted));
+    }
+    pause(300);
+    main_do(|| {
+        let shown = help().unwrap().contentView().unwrap();
+        let shown = shown.downcast::<NSScrollView>().unwrap();
+        save(&shown.documentView().unwrap(), folder, "home-6");
+        save(&shown, folder, "home-7");
+        help().unwrap().close();
+        settings().unwrap().makeKeyWindow();
+    });
+    main_do(|| command(W, "w"));
+    wait("closed", || !settings().is_some_and(|w| w.isVisible()));
+    main_do(|| main_window().makeKeyAndOrderFront(None));
+
+    let picture = |name: &str| {
+        pause(150);
+        main_do(|| save(&home_line(), folder, name));
+    };
+    let is_ready = || !home_line().isHidden() && has_field();
+    let say = |text: &str| {
+        main_do(|| type_question(text));
+        press(RETURN, "\r");
+    };
+    run_line("clear; echo un'touched'");
+    wait("something on the screen", || screen().contains("untouched"));
+    let before = main_do(screen);
+    let rows = main_do(|| app().view().grid_size().rows);
+    main_do(|| command(H, "h"));
+    wait("Command-H opens a line below the terminal", is_ready);
+    assert_eq!(main_do(|| app().view().grid_size().rows), rows);
+    picture("home-1");
+    say("Wie spät ist es?");
+    let clock = ("Wie spät ist es?".to_string(), "Es ist 17:54".to_string());
+    wait("Home Assistant answers", || {
+        turns() == [clock.clone()] && is_ready()
+    });
+    assert_eq!(main_do(screen), before, "the terminal notices nothing");
+    say("pieces");
+    wait("an answer in pieces, and the field is back", || {
+        turns().len() == 2 && is_ready()
+    });
+    assert_eq!(main_do(turns)[1].1, "Im Flur ist es an.");
+    let heard = server.heard();
+    assert!(!heard[0].contains("conversation_id"));
+    assert!(heard[1].contains(r#""conversation_id":"conv-1""#));
+    picture("home-3");
+    press(UP, "\u{f700}");
+    press(UP, "\u{f700}");
+    assert_eq!(main_do(sentence).as_deref(), Some("Wie spät ist es?"));
+    press(DOWN, "\u{f701}");
+    press(DOWN, "\u{f701}");
+    assert_eq!(main_do(sentence).as_deref(), Some(""));
+    say("error");
+    wait("a reason instead of an answer", || {
+        turns().len() == 3 && is_ready()
+    });
+    assert_eq!(main_do(turns)[2].1, "Unexpected error");
+    assert_eq!(main_do(sentence).as_deref(), Some("error"));
+    picture("home-4");
+    main_do(|| command(H, "h"));
+    assert!(main_do(is_ready), "Command-H does not close a sentence");
+    press_command(N, "n");
+    wait("Command-N begins a new conversation", || {
+        turns().is_empty() && sentence().as_deref() == Some("error") && is_ready()
+    });
+
+    let is_waiting = || app().home_line().chat(|c| c.waiting.is_some()) == Some(true);
+    main_do(|| command(0, "a"));
+    say("slow");
+    wait("it takes a while", is_waiting);
+    pause(600);
+    picture("home-2");
+    press(ESCAPE, "\u{1b}");
+    wait("Escape stops waiting and gives the sentence back", || {
+        !is_waiting() && sentence().as_deref() == Some("slow") && is_ready()
+    });
+    pause(2500);
+    assert!(
+        main_do(turns).is_empty(),
+        "the late answer shows up nowhere"
+    );
+    press(RETURN, "\r");
+    main_do(|| command(T, "t"));
+    wait("a second tab without the line", || {
+        tabs() == (1, 2) && home_line().isHidden() && !has_field()
+    });
+    main_do(|| command(H, "h"));
+    wait("it has its own", || is_ready() && turns().is_empty());
+    say("slow");
+    wait("it waits as well", is_waiting);
+    // Closed any earlier, nothing would be sent at all.
+    let is_slow = |m: &String| m.contains(r#""slow""#);
+    wait("Home Assistant has heard it", || {
+        server.heard().into_iter().filter(is_slow).count() == 3
+    });
+    main_do(|| command(W, "w"));
+    wait("back in the first tab", || {
+        tabs() == (0, 1) && !home_line().isHidden()
+    });
+    wait("its answer has come, or comes now", || {
+        turns() == [("slow".into(), "That took a while".into())] && is_ready()
+    });
+    pause(2300);
+    assert_eq!(main_do(turns).len(), 1, "nothing from the closed tab");
+    assert_eq!(server.finished(), 3, "Home Assistant has done all of it");
+
+    // The keyboard stays where the user has put it, or a command would end up in the line.
+    let has_terminal = || {
+        let first = main_window().firstResponder().unwrap();
+        first.downcast_ref::<NSView>() == Some(&part("CrustTerminalView"))
+    };
+    for in_line in [false, true] {
+        main_do(|| {
+            main_window().makeFirstResponder(Some(&part("CrustTerminalView")));
+            if in_line {
+                command(H, "h");
+            }
+        });
+        let is_kept = || !home_line().isHidden() && has_terminal() != in_line;
+        assert!(main_do(is_kept));
+        main_do(|| command(T, "t"));
+        wait("another tab", || tabs() == (1, 2) && has_terminal());
+        run_line("sleep 1; exit");
+        main_do(|| command(18, "1"));
+        wait("the keyboard is where it was", || {
+            tabs() == (0, 2) && is_kept()
+        });
+        wait("the other tab ends by itself", || tabs() == (0, 1));
+        assert!(main_do(is_kept), "and changes nothing");
+    }
+
+    let open = || (!ask_line().isHidden(), !home_line().isHidden());
+    main_do(|| command(K, "k"));
+    wait("Command-K takes the place", || {
+        open() == (true, false) && phase() == Some(Phase::Asking) && has_field()
+    });
+    main_do(|| command(H, "h"));
+    wait("and Command-H takes it back", || {
+        open() == (false, true) && phase().is_none() && is_ready()
+    });
+    press(ESCAPE, "\u{1b}");
+    wait("Escape gives the keyboard to the terminal", || {
+        let first = main_window().firstResponder().unwrap();
+        open() == (false, false)
+            && first.downcast_ref::<NSView>() == Some(&part("CrustTerminalView"))
+    });
+    run_line("clear; sleep 4");
+    wait("a program is running", || {
+        app().active().unwrap().running().as_deref() == Some("sleep")
+    });
+    main_do(|| command(H, "h"));
+    wait("the conversation is still there", || {
+        is_ready() && turns().len() == 1
+    });
+    say("Wie spät ist es?");
+    wait("and goes on while a program runs", || {
+        turns().last() == Some(&clock)
+            && app().active().unwrap().running().as_deref() == Some("sleep")
+    });
+    main_do(|| {
+        app().set_home_server("");
+        app().set_home_token("");
+    });
+    wait("without a server the line is gone", || {
+        home_line().isHidden() && app().home_state() == State::Empty
+    });
+    assert_eq!(main_do(|| app().vault().read()), None);
+    main_do(|| command(H, "h"));
+    wait("and Command-H hides Crust again", || ns_app().isHidden());
+    main_do(|| app().show());
+    wait("shown for the rest", || {
+        main_window().isKeyWindow() && main_window().alphaValue() == 1.0
+    });
+    wait("the program is done", || {
+        app().active().unwrap().running().is_none()
+    });
+
     println!("a new version");
     main_do(|| {
         app().change(|s| s.check_updates = true);
@@ -1540,24 +1863,14 @@ fn script(folder: &std::path::Path) {
         says("signed in to your Claude plan") && path(None) == fake
     });
     main_do(|| unsafe { control::<NSButton>(sel!(explainAssistantPath:)).performClick(None) });
-    let help = || {
-        let windows = NSApplication::sharedApplication(mtm()).windows();
-        let texts = |w: &NSWindow| {
-            let views = w.contentView().map(|v| all_views(&v)).unwrap_or_default();
-            let mut fields = views
-                .into_iter()
-                .filter_map(|v| v.downcast::<NSTextField>().ok());
-            fields.any(|f| f.stringValue().to_string().contains("-o BatchMode"))
-        };
-        windows.iter().find(|w| w.isVisible() && texts(w))
-    };
+    let help = || window_with("-o BatchMode");
     wait("the question mark shows the script", || help().is_some());
     pause(400);
     main_do(|| save(&help().unwrap().contentView().unwrap(), folder, "help"));
     main_do(|| help().unwrap().close());
     main_do(|| settings().unwrap().makeKeyWindow());
     main_do(|| app().change(|s| (s.opacity, s.blur) = (0.5, 33.0)));
-    for name in ["General", "Window", "Appearance", "AI"] {
+    for name in ["General", "Window", "Appearance", "AI", "Home Assistant"] {
         main_do(|| choose_tab(name));
         pause(300);
         main_do(|| {

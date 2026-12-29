@@ -2,6 +2,16 @@
 
 What is new in Crust, latest version first. The downloads are on the [releases page](https://github.com/orangecoding/crust/releases).
 
+## 2.1.0 (2026-12-29)
+
+### New
+
+- Cmd+H talks to Home Assistant. A line with the prompt `>>> HomeAssistant >` opens below the terminal, you type a sentence, and the answer appears as text. It goes to the assistant you have marked as preferred there. Every tab has its own conversation, Cmd+N begins a new one. It needs the address and a token, both under "Home Assistant" in the settings. Your devices have to be exposed to that assistant, and "How to configure" there shows with pictures how to do it. Only your sentence is sent, nothing from the terminal.
+
+### Changed
+
+- Once Home Assistant is set up, Cmd+H no longer hides Crust. "Hide Crust" stays in the menu, without a key.
+
 ## 2.0.1 (2026-12-29)
 
 ### Fixed

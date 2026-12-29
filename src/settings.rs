@@ -12,6 +12,8 @@ use objc2_foundation::*;
 
 use crate::app::app;
 use crate::config::{Animation, BLUR, DURATION, FONT_SIZES, NOBODY, OPACITY, Settings};
+use crate::home::{self, Address};
+use crate::homehelp;
 use crate::hotkey::{self, Hotkey};
 use crate::input::Mods;
 use crate::limits::{self, Answer, Assistant, Light};
@@ -26,6 +28,8 @@ const SIZE: NSSize = NSSize::new(520.0, 250.0);
 /// Right edge of the labels, and left edge of what they are for.
 const LABEL: f64 = 140.0;
 const FIELD: f64 = 152.0;
+/// Stands in the field for the token when there is one. The token itself never comes here.
+const SAVED: &str = "················";
 
 /// The tabs of the window, in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,10 +38,17 @@ pub enum Page {
     Window,
     Appearance,
     Ai,
+    Home,
 }
 
 impl Page {
-    const ALL: [Page; 4] = [Page::General, Page::Window, Page::Appearance, Page::Ai];
+    const ALL: [Page; 5] = [
+        Page::General,
+        Page::Window,
+        Page::Appearance,
+        Page::Ai,
+        Page::Home,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -45,6 +56,7 @@ impl Page {
             Page::Window => "Window",
             Page::Appearance => "Appearance",
             Page::Ai => "AI",
+            Page::Home => "Home Assistant",
         }
     }
 
@@ -58,6 +70,7 @@ impl Page {
             Page::Window => ns_string!("macwindow"),
             Page::Appearance => ns_string!("textformat"),
             Page::Ai => return Some(chevrons()),
+            Page::Home => ns_string!("house"),
         };
         NSImage::imageWithSystemSymbolName_accessibilityDescription(symbol, None)
     }
@@ -105,6 +118,12 @@ pub struct Controls {
     limits: Retained<NSButton>,
     black_out: Retained<NSButton>,
     preview: Retained<NSButton>,
+    home_server: Retained<NSTextField>,
+    home_token: Retained<NSSecureTextField>,
+    /// Leads to the page on which Home Assistant makes a token.
+    home_create: Retained<NSButton>,
+    home_question: Retained<NSButton>,
+    home_state: Retained<NSTextField>,
     login: Retained<NSButton>,
     restore_tabs: Retained<NSButton>,
     notify: Retained<NSButton>,
@@ -137,6 +156,11 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _: &NSNotification) {
             app().check_assistant();
+            // The same goes for those who have just made a token, or let Crust into the network.
+            let is_seen = !self.controls().pages[Page::Home as usize].isHidden();
+            if is_seen && app().home_state().is_worth_another_try() {
+                app().check_home();
+            }
         }
 
         // Otherwise the field would keep waiting, and the current hotkey would stay switched off.
@@ -144,6 +168,34 @@ define_class!(
         fn window_did_resign_key(&self, _: &NSNotification) {
             self.controls().recorder.set_recording(false);
             self.keep_assistant_path();
+            self.keep_home_server();
+            self.keep_home_token();
+        }
+    }
+
+    unsafe impl NSControlTextEditingDelegate for SettingsWindow {
+        #[unsafe(method(controlTextDidChange:))]
+        fn did_change(&self, _: &NSNotification) {
+            self.allow_create();
+            // Whoever has just pasted it does not expect to have to press Return as well.
+            let text = self.controls().home_token.stringValue().to_string();
+            if typed_token(&text).is_some_and(|token| is_whole(&token)) {
+                self.keep_home_token();
+            }
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for SettingsWindow {}
+
+    unsafe impl NSPopoverDelegate for SettingsWindow {
+        /// The pictures in it need a few megabytes.
+        #[unsafe(method(popoverDidClose:))]
+        fn popover_did_close(&self, _: &NSNotification) {
+            let mut help = self.controls().help.borrow_mut();
+            if let Some(closed) = help.take_if(|h| !h.isShown()) {
+                // It is still busy closing.
+                let _ = Retained::autorelease_ptr(closed);
+            }
         }
     }
 
@@ -298,13 +350,7 @@ define_class!(
 
         #[unsafe(method(explainAssistantPath:))]
         fn explain_assistant_path(&self, sender: &NSButton) {
-            let help = self.build_help();
-            help.showRelativeToRect_ofView_preferredEdge(
-                sender.bounds(),
-                sender,
-                NSRectEdge::MaxX,
-            );
-            self.controls().help.replace(Some(help));
+            self.show_help(self.build_help(), sender);
         }
 
         #[unsafe(method(copyScript:))]
@@ -313,6 +359,48 @@ define_class!(
                 app().settings().assistant.unwrap_or_default(),
             ));
             sender.setTitle(ns_string!("Copied"));
+        }
+
+        #[unsafe(method(homeServerChanged:))]
+        fn home_server_changed(&self, _sender: &NSTextField) {
+            self.keep_home_server();
+        }
+
+        #[unsafe(method(homeTokenChanged:))]
+        fn home_token_changed(&self, _sender: &NSTextField) {
+            self.keep_home_token();
+        }
+
+        #[unsafe(method(createToken:))]
+        fn create_token(&self, _sender: Option<&AnyObject>) {
+            self.controls().window.makeFirstResponder(None);
+            self.open_home(Address::tokens);
+        }
+
+        #[unsafe(method(explainHome:))]
+        fn explain_home(&self, sender: &NSButton) {
+            self.controls().window.makeFirstResponder(None);
+            let has_address = self.typed_address().is_some();
+            let looks = [unsafe { NSAppearanceNameAqua }, unsafe {
+                NSAppearanceNameDarkAqua
+            }];
+            let look = sender
+                .effectiveAppearance()
+                .bestMatchFromAppearancesWithNames(&NSArray::from_slice(&looks));
+            let is_dark = look.is_some_and(|l| &*l == looks[1]);
+            let help = homehelp::popover(self, has_address, is_dark, self.mtm());
+            // Also for a click on the text next to it.
+            self.show_help(help, &self.controls().home_question);
+        }
+
+        #[unsafe(method(openAssistants:))]
+        fn open_assistants(&self, _sender: Option<&AnyObject>) {
+            self.open_home(Address::assistants);
+        }
+
+        #[unsafe(method(openExposed:))]
+        fn open_exposed(&self, _sender: Option<&AnyObject>) {
+            self.open_home(Address::exposed);
         }
 
         #[unsafe(method(notifyChanged:))]
@@ -418,6 +506,9 @@ impl SettingsWindow {
         if let Some(bar) = c.window.toolbar() {
             bar.setSelectedItemIdentifier(Some(&name));
         }
+        if page == Page::Home {
+            app().check_home();
+        }
     }
 
     pub fn show(&self) {
@@ -437,6 +528,48 @@ impl SettingsWindow {
     fn keep_assistant_path(&self) {
         let path = self.controls().assistant_path.stringValue().to_string();
         app().set_assistant_path(path.trim());
+    }
+
+    fn show_help(&self, help: Retained<NSPopover>, button: &NSButton) {
+        help.setDelegate(Some(ProtocolObject::from_ref(self)));
+        let edge = NSRectEdge::MaxX;
+        help.showRelativeToRect_ofView_preferredEdge(button.bounds(), button, edge);
+        self.controls().help.replace(Some(help));
+    }
+
+    /// Opens a page of Home Assistant in the browser.
+    fn open_home(&self, page: fn(&Address) -> String) {
+        if let Some(address) = self.typed_address()
+            && let Some(url) = NSURL::URLWithString(&NSString::from_str(&page(&address)))
+        {
+            NSWorkspace::sharedWorkspace().openURL(&url);
+        }
+    }
+
+    fn typed_address(&self) -> Option<Address> {
+        Address::parse(&self.controls().home_server.stringValue().to_string())
+    }
+
+    fn allow_create(&self) {
+        let is_possible = self.typed_address().is_some();
+        self.controls().home_create.setEnabled(is_possible);
+    }
+
+    fn keep_home_server(&self) {
+        let text = self.controls().home_server.stringValue().to_string();
+        app().set_home_server(&text);
+    }
+
+    fn keep_home_token(&self) {
+        let field = &self.controls().home_token;
+        let had_token = app().settings().home_token;
+        let Some(token) = typed_token(&field.stringValue().to_string()) else {
+            return;
+        };
+        if had_token || !token.is_empty() {
+            app().set_home_token(&token);
+            field.setStringValue(&token_shown(&app().settings()));
+        }
     }
 
     /// Brings all controls in line with the settings. `answer` is what the assistant said last.
@@ -498,6 +631,7 @@ impl SettingsWindow {
         }
         c.kube.setEnabled(s.status_bar);
         self.show_assistant(s, answer);
+        self.show_home(s);
         c.recorder
             .show_key(s.hotkey.as_ref().map(|k| k.label.clone()));
 
@@ -519,18 +653,7 @@ impl SettingsWindow {
                 "No AI. ⌘K clears the buffer, as it always did.".into(),
             ),
         };
-        let (mark, tint) = match light {
-            Light::Off => ("○", NSColor::secondaryLabelColor()),
-            Light::Good => ("●", NSColor::systemGreenColor()),
-            Light::Almost => ("●", NSColor::systemOrangeColor()),
-            Light::Bad => ("✕", NSColor::systemRedColor()),
-        };
-        let font = ui::font(12.0, unsafe { NSFontWeightRegular });
-        let state = NSMutableAttributedString::new();
-        for (part, color) in [(mark, tint), (&format!("  {text}"), NSColor::labelColor())] {
-            state.appendAttributedString(&ui::text(part, &font, &color, NSTextAlignment::Left));
-        }
-        c.state.setAttributedStringValue(&state);
+        c.state.setAttributedStringValue(&with_light(light, &text));
         c.sign_in.setHidden(answer != Answer::NoPlan);
         for view in &c.program {
             view.setHidden(s.assistant.is_none());
@@ -553,6 +676,30 @@ impl SettingsWindow {
             let path = NSString::from_str(s.assistant_path());
             c.assistant_path.setStringValue(&path);
         }
+    }
+
+    /// The tab with Home Assistant.
+    fn show_home(&self, s: &Settings) {
+        let c = self.controls();
+        let state = app().home_state();
+        // Not while somebody is typing there, and what is no address stays to be corrected.
+        if c.home_server.currentEditor().is_none() && state != home::State::NoAddress {
+            c.home_server
+                .setStringValue(&NSString::from_str(&s.home_server));
+        }
+        if c.home_token.currentEditor().is_none() {
+            c.home_token.setStringValue(&token_shown(s));
+        }
+        self.allow_create();
+        let (light, text) = state.explain();
+        let text = with_light(light, &text);
+        // This one can be longer than a line. The others begin below the first word.
+        let style = NSMutableParagraphStyle::new();
+        style.setHeadIndent(17.0);
+        let all = NSRange::new(0, text.length());
+        // SAFETY: The attribute gets a value of the type it is documented with.
+        unsafe { text.addAttribute_value_range(NSParagraphStyleAttributeName, &style, all) };
+        c.home_state.setAttributedStringValue(&text);
     }
 
     fn build_help(&self) -> Retained<NSPopover> {
@@ -750,6 +897,50 @@ impl SettingsWindow {
         let black_out = p.checkbox(title, sel!(blackOutChanged:), 180.0);
         let title = "Always show me the text first";
         let preview = p.checkbox(title, sel!(previewChanged:), 204.0);
+
+        let p = on(Page::Home);
+        let right = SIZE.width - 20.0;
+        let how = p.button("How to configure", sel!(explainHome:), 0.0, 8.0, 0.0);
+        how.setBordered(false);
+        how.sizeToFit();
+        let width = how.frame().size.width;
+        p.add(&how, right - 28.0 - 6.0 - width, 8.0, width, 28.0);
+        let home_question = p.button("", sel!(explainHome:), right - 28.0, 8.0, 28.0);
+        home_question.setBezelStyle(NSBezelStyle::HelpButton);
+        let edit = |field: &NSTextField, action: Sel| unsafe {
+            field.setTarget(Some(target));
+            field.setAction(Some(action));
+            if let Some(cell) = field.cell() {
+                cell.setSendsActionOnEndEditing(true);
+                cell.setScrollable(true);
+            }
+        };
+        p.label("Server", 48.0);
+        let home_server = NSTextField::textFieldWithString(ns_string!(""), mtm);
+        home_server.setPlaceholderString(Some(ns_string!("homeassistant.local:8123")));
+        unsafe { home_server.setDelegate(Some(ProtocolObject::from_ref(self))) };
+        edit(&home_server, sel!(homeServerChanged:));
+        p.add(&home_server, FIELD, 47.0, 292.0, 22.0);
+        p.label("Token", 80.0);
+        let home_token = NSSecureTextField::new(mtm);
+        unsafe { home_token.setDelegate(Some(ProtocolObject::from_ref(self))) };
+        edit(&home_token, sel!(homeTokenChanged:));
+        p.add(&home_token, FIELD, 79.0, 196.0, 22.0);
+        unsafe {
+            home_server.setNextKeyView(Some(&home_token));
+            home_token.setNextKeyView(Some(&home_server));
+        }
+        let home_create = p.button("Create…", sel!(createToken:), FIELD + 200.0, 76.0, 92.0);
+        let home_state = p.text(FIELD, 112.0, SIZE.width - FIELD - 24.0);
+        home_state.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+        home_state.setUsesSingleLineMode(false);
+        home_state.setMaximumNumberOfLines(4);
+        p.add(&home_state, FIELD, 115.0, SIZE.width - FIELD - 24.0, 66.0);
+        let hint = "Your devices have to be exposed to the voice assistant first.";
+        p.hint(hint, 194.0);
+        let hint = "Only what you type after ⌘H is sent, nothing from the terminal.";
+        p.hint(hint, 211.0);
+
         let program: [Retained<NSView>; 4] = [
             Retained::into_super(Retained::into_super(program)),
             Retained::into_super(Retained::into_super(assistant_path.clone())),
@@ -782,6 +973,11 @@ impl SettingsWindow {
             limits,
             black_out,
             preview,
+            home_server,
+            home_token,
+            home_create,
+            home_state,
+            home_question,
             login,
             restore_tabs,
             notify,
@@ -792,6 +988,43 @@ impl SettingsWindow {
             recorder,
         }
     }
+}
+
+/// How a connection is, in a color and in words.
+fn with_light(light: Light, text: &str) -> Retained<NSMutableAttributedString> {
+    let (mark, tint) = match light {
+        Light::Off => ("○", NSColor::secondaryLabelColor()),
+        Light::Good => ("●", NSColor::systemGreenColor()),
+        Light::Almost => ("●", NSColor::systemOrangeColor()),
+        Light::Bad => ("✕", NSColor::systemRedColor()),
+    };
+    let font = ui::font(12.0, unsafe { NSFontWeightRegular });
+    let whole = NSMutableAttributedString::new();
+    for (part, color) in [(mark, tint), (&format!("  {text}"), NSColor::labelColor())] {
+        whole.appendAttributedString(&ui::text(part, &font, &color, NSTextAlignment::Left));
+    }
+    whole
+}
+
+fn token_shown(s: &Settings) -> Retained<NSString> {
+    NSString::from_str(if s.home_token { SAVED } else { "" })
+}
+
+/// What was typed into the field for the token. `None` if that was nothing, and empty if the token
+/// is to go. Whoever pastes into the dots does not always select them before.
+fn typed_token(text: &str) -> Option<String> {
+    let token = text.replace('·', "");
+    let is_untouched = token.is_empty() && !text.is_empty();
+    (!is_untouched).then(|| token.trim().into())
+}
+
+/// Whether nothing is missing from a token of Home Assistant. They have three parts, and the
+/// signature at the end always has the same length. Trying one that is only half typed would count
+/// as a failed login there.
+fn is_whole(token: &str) -> bool {
+    const SIGNATURE: usize = 43;
+    let parts: Vec<&str> = token.split('.').collect();
+    parts.len() == 3 && !parts[0].is_empty() && !parts[1].is_empty() && parts[2].len() == SIGNATURE
 }
 
 /// Puts controls on a page. `top` is their distance from the upper edge.
@@ -1058,5 +1291,31 @@ impl Recorder {
                 NSBeep();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_token_stays() {
+        let typed = |text: &str| typed_token(text);
+        assert_eq!(typed(SAVED), None);
+        assert_eq!(typed("···"), None, "somebody has pressed Delete once");
+        assert_eq!(typed(""), Some("".into()));
+        assert_eq!(typed("abc.d_e-f\n"), Some("abc.d_e-f".into()));
+        let pasted = format!("····abc{}", &SAVED[8..]);
+        assert_eq!(typed(&pasted), Some("abc".into()), "in the middle");
+    }
+
+    #[test]
+    fn knows_a_whole_token() {
+        let whole = format!("eyJhbGci.eyJpc3Mi.{}", "x".repeat(43));
+        assert!(is_whole(&whole));
+        assert!(!is_whole(&whole[1..].replace("yJhbGci", "")), "no head");
+        assert!(!is_whole(&whole[..whole.len() - 1]), "one is missing");
+        assert!(!is_whole(&format!("{whole}x")));
+        assert!(!is_whole(""));
     }
 }

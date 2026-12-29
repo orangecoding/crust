@@ -31,8 +31,17 @@
 	</dict>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<!-- For Home Assistant, which most people run at home without a certificate. The address is always
+	     one the user has entered. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Crust talks to your Home Assistant if you have entered its address in the settings. Programs in your tabs may need this as well.</string>
 	<!-- Below the version in the About window. -->
 	<key>NSHumanReadableCopyright</key>
 	<string>Made with ❤️ by Christian Kellner</string>

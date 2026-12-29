@@ -49,6 +49,33 @@ Nothing leaves your Mac before you ask. Crust blacks out passwords, tokens and p
 
 In the same place you choose between Claude Code, Codex and none at all. Without one, Cmd+K clears the buffer.
 
+## Home Assistant
+
+If you run [Home Assistant](https://www.home-assistant.io), you can talk to it from here. Press Cmd+H, type a sentence, press Return:
+
+```
+>>> HomeAssistant > turn off the light in the office
+The light in the office is off.
+>>> HomeAssistant > and in the hall?
+It is still on there.
+```
+
+The sentence goes to the assistant you have marked as preferred under "Voice assistants" in Home Assistant, so it can do whatever your voice assistant can. Here you type, and the answer is text. Nothing listens and nothing speaks.
+
+The line sits below the terminal, like the one for questions. It works while a build is running, and the shell doesn't notice any of it. Every tab has its own conversation. Arrow up brings back earlier sentences, Cmd+N begins a new conversation, and Esc closes the line. After five quiet minutes Home Assistant itself forgets what you were talking about, so say the whole thing again then.
+
+Esc while you wait only ends the waiting. What Home Assistant has begun, it finishes.
+
+To set it up, go to "Home Assistant" in the settings and enter the address, for example `homeassistant.local:8123`. "Create…" opens the page on which Home Assistant makes tokens, they are at the very bottom. Paste yours into the second field, and the text below tells you whether it works. macOS may ask whether Crust can use your local network. It has to, or it never gets to the server.
+
+Home Assistant also needs an assistant, and your devices have to be exposed to it, otherwise it doesn't know them. The assistant is usually there already. "How to configure" at the top explains both with pictures, and its buttons open the right pages of your server.
+
+Until all of that is done, Cmd+H hides Crust like any other app. After that you find "Hide Crust" only in the menu.
+
+What you type is sent, and nothing from the terminal. If the connection breaks off, Crust doesn't send the sentence again by itself, since nobody knows whether the light has already been switched.
+
+The token is in your keychain. Other programs you run can read it there too. With an address that begins with `http://`, it goes through the network unencrypted. Most people do that at home, but from anywhere else use `https://`.
+
 ## Install
 
 You need a Mac with Apple silicon and macOS 14 or later.
@@ -246,7 +273,8 @@ For this it asks GitHub for the address of the latest release and, if that is a 
 | Cmd+Backspace | delete the line |
 | Cmd+click | open a link or file, or the menu of a pod |
 | Cmd+K | ask Claude Code or Codex |
-| Cmd+N | begin a new chat, while the line for questions is open |
+| Cmd+H | talk to Home Assistant, once it is set up |
+| Cmd+N | begin a new conversation, while one of these two lines is open |
 | Cmd+Shift+K | clear the buffer |
 | Cmd+Plus, Cmd+Minus, Cmd+0 | font size |
 | Cmd+Comma | settings |
@@ -262,7 +290,7 @@ If a program is still running in a tab, Crust asks before it closes the tab. You
 - Every tab keeps 10,000 lines. Everything more than about a hundred lines above the screen is compressed after a second, so a full tab only adds about 2 MB. Scroll up and it comes back piece by piece. At the very top that is around 35 MB, until you return to the bottom.
 - The picture of the window is the largest single piece of memory, so a bigger window needs more. It is given back while the window is hidden, which leaves about 16 MB.
 - The black hole needs about 30 MB and the explosion about 50 MB while they play, and nothing afterwards.
-- Opening the settings costs about 8 MB, which macOS keeps until you quit.
+- Opening the settings costs about 8 MB, which macOS keeps until you quit. The line for Home Assistant costs about 4 MB in the same way, from the first time you open it.
 - The status bar stops measuring while the window is hidden.
 
 ## Build it yourself
@@ -284,15 +312,13 @@ CRUST_UI_TEST=/tmp/crust-shots cargo test --test ui
 
 ## Releases
 
-Raise the version in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, write down in [CHANGELOG.md](CHANGELOG.md) what is new, and push to master. GitHub then runs the tests, builds the app and publishes it with the zip. Pushes without a higher version do nothing.
-
-Sometimes GitHub has no Mac to spare and gives up after 15 minutes. Then the same can be done from your own one, with the [GitHub CLI](https://cli.github.com) and after the push:
+Raise the version in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, write down in [CHANGELOG.md](CHANGELOG.md) what is new, and push to master. The rest happens on your own Mac, with the [GitHub CLI](https://cli.github.com):
 
 ```sh
 ./scripts/release.sh
 ```
 
-It builds the last commit, asks before it publishes anything and calls off the run on GitHub if that is still waiting. With `--dry-run` it only builds the zip.
+It runs the tests, builds the last commit and asks before it publishes anything. With `--dry-run` it only builds the zip. GitHub used to do this after every push, but too often it had no Mac to spare.
 
 Terminal emulation comes from [alacritty_terminal](https://crates.io/crates/alacritty_terminal).
 

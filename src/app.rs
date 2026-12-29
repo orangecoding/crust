@@ -20,6 +20,8 @@ use crate::askline::AskLine;
 use crate::config::{Animation, FONT_SIZES, Settings};
 use crate::effects::{self, Toggle};
 use crate::git;
+use crate::home::{self, Address};
+use crate::homeline::HomeLine;
 use crate::hotkey::{self, Hotkey, Registration};
 use crate::kube;
 use crate::limits::{self, Assistant, Limits};
@@ -39,6 +41,7 @@ use crate::tabbar::{Tab, TabBar};
 use crate::talk::{Notice, Phase};
 use crate::ui::{self, rect};
 use crate::updates::{self, Update};
+use crate::vault::Vault;
 use crate::view::{TerminalView, color_reply, set_pasteboard};
 
 /// How often the status bar updates.
@@ -80,8 +83,14 @@ pub struct App {
     frame: Retained<NSView>,
     status_bar: Retained<StatusBar>,
     ask_line: Retained<AskLine>,
-    /// Asks, and clears the buffer. They share a key if nobody is to be asked.
-    ask_items: OnceCell<[Retained<NSMenuItem>; 2]>,
+    /// In the same place. Only one of the two is open.
+    home_line: Retained<HomeLine>,
+    /// The token for Home Assistant.
+    vault: Vault,
+    /// How the connection to it is, and how many times that was tried.
+    home_state: RefCell<home::State>,
+    home_checks: Cell<u64>,
+    menu_items: OnceCell<MenuItems>,
     title_height: f64,
 
     tabs: RefCell<Vec<Rc<Session>>>,
@@ -128,6 +137,14 @@ pub struct App {
     news_window: RefCell<Option<Retained<NewsWindow>>>,
     sampler: RefCell<Sampler>,
     timer: RefCell<Option<Retained<NSTimer>>>,
+}
+
+/// Those that share a key. Who gets it depends on whether there is somebody to ask.
+struct MenuItems {
+    ask: Retained<NSMenuItem>,
+    clear: Retained<NSMenuItem>,
+    home: Retained<NSMenuItem>,
+    hide: Retained<NSMenuItem>,
 }
 
 thread_local! {
@@ -230,7 +247,15 @@ impl App {
             status_bar: StatusBar::new(mtm),
             frame: NSView::new(mtm),
             ask_line: AskLine::new(mtm),
-            ask_items: OnceCell::new(),
+            home_line: HomeLine::new(mtm),
+            // Every program that contains this has its own, also the test.
+            vault: Vault::new(&format!(
+                "{} Home Assistant",
+                NSProcessInfo::processInfo().processName()
+            )),
+            home_state: RefCell::default(),
+            home_checks: Cell::new(0),
+            menu_items: OnceCell::new(),
             view,
             window,
             title_height,
@@ -286,6 +311,7 @@ impl App {
             &app.tab_bar,
             &app.status_bar,
             &app.ask_line,
+            &app.home_line,
         ] {
             root.addSubview(part);
         }
@@ -302,8 +328,8 @@ impl App {
             app.show();
         }
         // Comes after the window, which does not need to wait for it.
-        let _ = app.ask_items.set(build_menu(mtm));
-        app.update_ask_items();
+        let _ = app.menu_items.set(build_menu(mtm));
+        app.update_menu_items();
         app.update_menu_icon();
         // Not needed before the first use of the hotkey, and starting is busy enough as it is.
         let later = dispatch2::DispatchTime::NOW.time(1_000_000_000);
@@ -347,16 +373,20 @@ impl App {
         for part in [&*self.view as &NSView, &self.frame] {
             part.setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewHeightSizable);
         }
-        self.ask_line
-            .setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        for line in [&*self.ask_line as &NSView, &self.home_line] {
+            line.setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        }
         self.status_bar.setHidden(!settings.status_bar);
         drop(settings);
-        // The terminal keeps the larger part.
-        let ask = self.ask_line.arrange(w, ((h - top - bottom) * 0.6).floor());
+        // The terminal keeps the larger part. One of the lines is closed and needs nothing.
+        let most = ((h - top - bottom) * 0.6).floor();
+        let ask = self.ask_line.arrange(w, most) + self.home_line.arrange(w, most);
         self.tab_bar.setFrame(rect(0.0, h - top, w, top));
         self.status_bar
             .setFrame(rect(0.0, 0.0, w, statusbar::HEIGHT));
-        self.ask_line.setFrame(rect(0.0, bottom, w, ask));
+        for line in [&*self.ask_line as &NSView, &self.home_line] {
+            line.setFrame(rect(0.0, bottom, w, ask));
+        }
         // The terminal does not get smaller. Programs would have to draw everything again with
         // every line of an answer, and what was cleared would come back once the line closes.
         let below = bottom + ask;
@@ -386,9 +416,24 @@ impl App {
         &self.ask_line
     }
 
-    /// The menu says who will be asked. Without anybody, Command-K clears the buffer as ever.
-    fn update_ask_items(&self) {
-        let Some([ask, clear]) = self.ask_items.get() else {
+    pub fn home_line(&self) -> &HomeLine {
+        &self.home_line
+    }
+
+    pub fn vault(&self) -> &Vault {
+        &self.vault
+    }
+
+    /// The menu says who will be asked. Without anybody, Command-K clears the buffer as ever, and
+    /// Command-H hides the app.
+    fn update_menu_items(&self) {
+        let Some(MenuItems {
+            ask,
+            clear,
+            home,
+            hide,
+        }) = self.menu_items.get()
+        else {
             return;
         };
         let assistant = self.settings.borrow().asks();
@@ -411,6 +456,15 @@ impl App {
         });
         clear.setKeyEquivalent(key);
         clear.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | shift);
+
+        let has_home = self.settings.borrow().home().is_some();
+        if !has_home {
+            self.home_line.close_all();
+        }
+        home.setHidden(!has_home);
+        let (with, without) = if has_home { (home, hide) } else { (hide, home) };
+        without.setKeyEquivalent(ns_string!(""));
+        with.setKeyEquivalent(ns_string!("h"));
     }
 
     pub fn settings(&self) -> Ref<'_, Settings> {
@@ -437,7 +491,11 @@ impl App {
         self.status_bar.setNeedsDisplay(true);
         self.window.invalidateShadow();
         self.prepare_animation();
-        self.update_ask_items();
+        self.update_menu_items();
+        self.refresh_settings();
+    }
+
+    fn refresh_settings(&self) {
         if let Some(w) = self.settings_window.get() {
             w.refresh(&self.settings.borrow(), self.limits_answer.get());
         }
@@ -1062,6 +1120,11 @@ impl App {
     }
 
     pub fn select_tab(&self, i: usize) {
+        self.home_line.leave();
+        self.turn_to(i);
+    }
+
+    fn turn_to(&self, i: usize) {
         if i >= self.tabs.borrow().len() {
             return;
         }
@@ -1082,6 +1145,8 @@ impl App {
         self.window.makeFirstResponder(Some(&self.view));
         self.ask_line.update();
         self.ask_line.selected();
+        self.home_line.update();
+        self.home_line.selected();
         self.view.request_frame();
         self.update_labels();
     }
@@ -1117,8 +1182,10 @@ impl App {
         let Some(i) = self.tabs.borrow().iter().position(|s| s.id == id) else {
             return;
         };
+        self.home_line.leave();
         let removed = self.tabs.borrow_mut().remove(i);
         self.ask_line.forget(id);
+        self.home_line.forget(id);
         {
             let mut closed = self.closed_tabs.borrow_mut();
             closed.push((i, Place::of(&removed)));
@@ -1145,7 +1212,7 @@ impl App {
             active.min(left - 1)
         };
         self.active.set(next);
-        self.select_tab(next);
+        self.turn_to(next);
     }
 
     /// Asks before ending running programs. `verb` names the button.
@@ -1570,9 +1637,7 @@ impl App {
 
     fn show_limits(&self) {
         self.watch_limits();
-        if let Some(w) = self.settings_window.get() {
-            w.refresh(&self.settings.borrow(), self.limits_answer.get());
-        }
+        self.refresh_settings();
     }
 
     fn limits_answered(&self, assistant: Assistant, chosen: &str, answer: limits::Answer) {
@@ -1591,6 +1656,75 @@ impl App {
         }
         self.limits_answer.set(answer);
         self.show_limits();
+    }
+
+    // Home Assistant
+
+    pub fn home_state(&self) -> home::State {
+        self.home_state.borrow().clone()
+    }
+
+    fn set_home_state(&self, state: home::State) {
+        // What is still on its way was about something else.
+        self.home_checks.set(self.home_checks.get() + 1);
+        self.home_state.replace(state);
+        self.refresh_settings();
+    }
+
+    /// Takes the address the way the user has written it. Nothing removes it, and what cannot be
+    /// one leaves the old one in place.
+    pub fn set_home_server(&self, text: &str) {
+        let address = Address::parse(text).map(|a| a.base());
+        if address.is_none() && !text.trim().is_empty() {
+            return self.set_home_state(home::State::NoAddress);
+        }
+        let address = address.unwrap_or_default();
+        let is_new = self.settings.borrow().home_server != address;
+        if is_new || self.home_state() == home::State::NoAddress {
+            self.home_state.take();
+            self.change(|s| s.home_server = address);
+            self.check_home();
+        }
+    }
+
+    /// Nothing removes it.
+    pub fn set_home_token(&self, token: &str) {
+        let has_token = !token.is_empty();
+        if has_token && !self.vault.save(token) {
+            return self.set_home_state(home::State::NoToken);
+        }
+        if !has_token {
+            self.vault.remove();
+        }
+        self.home_state.take();
+        self.change(|s| s.home_token = has_token);
+        self.check_home();
+    }
+
+    /// Tries whether Home Assistant can be reached and takes the token, for the settings.
+    pub fn check_home(&self) {
+        let Some(address) = self.settings.borrow().home() else {
+            return self.set_home_state(home::State::Empty);
+        };
+        // What has worked before may stay until it is known to be different.
+        let state = match self.home_state() {
+            home::State::Good => home::State::Good,
+            _ => home::State::Trying,
+        };
+        self.set_home_state(state);
+        let (number, vault) = (self.home_checks.get(), self.vault.clone());
+        std::thread::spawn(move || {
+            let token = vault.read().ok_or(home::Failure::Refused);
+            let state = match token.and_then(|token| home::check(&address, &token)) {
+                Ok(()) => home::State::Good,
+                Err(failure) => home::State::Bad(failure),
+            };
+            on_main(move |app| {
+                if app.home_checks.get() == number {
+                    app.set_home_state(state);
+                }
+            });
+        });
     }
 
     // Window events
@@ -1822,9 +1956,16 @@ define_class!(
 
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _: Option<&AnyObject>) {
-            // The line says that this is where to go on.
-            let missing = app().ask_line.phase() == Some(Phase::Notice(Notice::NotFound));
-            app().open_settings(missing.then_some(Page::Ai));
+            // One of the lines may say that this is where to go on.
+            let app = app();
+            let missing = app.ask_line.phase() == Some(Phase::Notice(Notice::NotFound));
+            let refused = app.home_line.chat(|c| c.is_open && c.is_refused()) == Some(true);
+            let page = match (missing, refused) {
+                (true, _) => Some(Page::Ai),
+                (_, true) => Some(Page::Home),
+                _ => None,
+            };
+            app.open_settings(page);
         }
 
         #[unsafe(method(ask:))]
@@ -1834,7 +1975,21 @@ define_class!(
                 app.show();
             }
             app.window.makeKeyWindow();
+            app.home_line.close();
             app.ask_line.toggle();
+        }
+
+        #[unsafe(method(askHome:))]
+        fn ask_home(&self, _: Option<&AnyObject>) {
+            let app = app();
+            if !app.is_shown() {
+                app.show();
+            }
+            app.window.makeKeyWindow();
+            if app.ask_line.phase().is_some() {
+                app.ask_line.close();
+            }
+            app.home_line.toggle();
         }
 
         #[unsafe(method(showNews:))]
@@ -1963,8 +2118,7 @@ fn menu_icon(mtm: MainThreadMarker) -> Retained<NSStatusItem> {
     icon
 }
 
-/// Returns the items for asking and for clearing the buffer.
-fn build_menu(mtm: MainThreadMarker) -> [Retained<NSMenuItem>; 2] {
+fn build_menu(mtm: MainThreadMarker) -> MenuItems {
     let item = |title: &str, action: Sel, key: &str| menu_item(mtm, title, action, key);
     let with_shift = |title: &str, action: Sel, key: &str| {
         let item = item(title, action, key);
@@ -1989,6 +2143,7 @@ fn build_menu(mtm: MainThreadMarker) -> [Retained<NSMenuItem>; 2] {
     let hide_others = item("Hide Others", sel!(hideOtherApplications:), "h");
     hide_others
         .setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
+    let hide = item("Hide Crust", sel!(hide:), "");
     add(
         "Crust",
         vec![
@@ -1997,7 +2152,7 @@ fn build_menu(mtm: MainThreadMarker) -> [Retained<NSMenuItem>; 2] {
             line(),
             item("Settings…", sel!(openSettings:), ","),
             line(),
-            item("Hide Crust", sel!(hide:), "h"),
+            hide.clone(),
             hide_others,
             item("Show All", sel!(unhideAllApplications:), ""),
             line(),
@@ -2005,11 +2160,13 @@ fn build_menu(mtm: MainThreadMarker) -> [Retained<NSMenuItem>; 2] {
         ],
     );
     let ask = item("Ask…", sel!(ask:), "k");
+    let home = item("Ask Home Assistant…", sel!(askHome:), "");
     let clear = item("Clear Buffer", sel!(clearBuffer:), "");
     add(
         "Shell",
         vec![
             ask.clone(),
+            home.clone(),
             item("New Tab", sel!(newTab:), "t"),
             with_shift("Reopen Closed Tab", sel!(reopenTab:), "T"),
             with_shift("Rename Tab", sel!(renameTab:), "R"),
@@ -2059,5 +2216,10 @@ fn build_menu(mtm: MainThreadMarker) -> [Retained<NSMenuItem>; 2] {
     let ns_app = NSApplication::sharedApplication(mtm);
     ns_app.setMainMenu(Some(&bar));
     ns_app.setWindowsMenu(Some(&window_menu));
-    [ask, clear]
+    MenuItems {
+        ask,
+        clear,
+        home,
+        hide,
+    }
 }

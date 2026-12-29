@@ -21,7 +21,7 @@ use objc2_foundation::*;
 
 use crate::agent::{self, Asking, Event, Question};
 use crate::app::{app, on_main, try_app};
-use crate::askpage::{AskPage, Colors, Hit, SIGN};
+use crate::askpage::{AskPage, Colors, HINTS, Hit, SIGN, draw_hints};
 use crate::context::{Context, Source};
 use crate::git;
 use crate::input::key;
@@ -37,10 +37,9 @@ use crate::view::set_pasteboard;
 /// Around everything, sideways and up.
 const PADDING: (f64, f64) = (16.0, 14.0);
 const GAP: f64 = 12.0;
-/// Heights of the row to type in, of a single line, and of the one with the hints.
+/// Heights of the row to type in, and of a single line.
 const FIELD: f64 = 26.0;
 const LINE: f64 = 24.0;
-const HINTS: f64 = 22.0;
 /// Beside the text that would be sent.
 const SIDE: f64 = 230.0;
 /// How often the sign moves, and how often to see whether a password is still asked for.
@@ -983,7 +982,7 @@ impl AskLine {
         (talk.phase == Phase::Busy && !calm).then(|| self.ivars().step.get())
     }
 
-    /// From the right, as many as there is room for. Returns where they begin.
+    /// Returns where they begin.
     fn draw_hints(
         &self,
         talk: &Talk,
@@ -992,39 +991,14 @@ impl AskLine {
         areas: &mut Vec<(NSRect, Act)>,
     ) -> f64 {
         // In these the terminal has the keyboard, and the keys work from there.
-        let alpha = if talk.phase == Phase::AtPrompt || self.has_focus() {
-            1.0
-        } else {
-            0.45
-        };
-        let (key_font, font) = (
-            ui::font(12.0, unsafe { NSFontWeightSemibold }),
-            ui::font(12.0, unsafe { NSFontWeightRegular }),
+        let is_active = talk.phase == Phase::AtPrompt || self.has_focus();
+        let place = rect(
+            PADDING.0,
+            y,
+            self.bounds().size.width - 2.0 * PADDING.0,
+            HINTS,
         );
-        let text = colors.text.colorWithAlphaComponent(alpha);
-        let light = colors.light.colorWithAlphaComponent(alpha);
-        let back = colors.key.colorWithAlphaComponent(alpha);
-        let mut x = self.bounds().size.width - PADDING.0;
-        for (key, label, act) in talk.hints().iter().rev() {
-            let label = ui::text(label, &font, &light, NSTextAlignment::Left);
-            let key = ui::text(key, &key_font, &text, NSTextAlignment::Left);
-            let (label_size, key_size) = (label.size(), key.size());
-            let key_width = key_size.width.ceil() + 14.0;
-            let total = key_width + 7.0 + label_size.width.ceil();
-            if x - total < PADDING.0 {
-                break;
-            }
-            let start = x - total;
-            let cap = rect(start, y, key_width, HINTS);
-            back.setFill();
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(cap, 5.0, 5.0).fill();
-            let middle = |size: NSSize| y + (HINTS - size.height) / 2.0;
-            key.drawAtPoint(NSPoint::new(start + 7.0, middle(key_size)));
-            label.drawAtPoint(NSPoint::new(start + key_width + 7.0, middle(label_size)));
-            areas.push((rect(start, y, total, HINTS), *act));
-            x = start - 18.0;
-        }
-        x + 18.0
+        draw_hints(&talk.hints(), place, is_active, colors, areas)
     }
 }
 

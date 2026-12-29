@@ -25,6 +25,8 @@ const PADDING: (f64, f64) = (14.0, 11.0);
 const WIDEST: f64 = 820.0;
 /// Width of the sign with the gap behind it.
 pub const SIGN: f64 = 34.0;
+/// Height of the row with the keys.
+pub const HINTS: f64 = 22.0;
 
 /// The colors of the panel, made from those of the terminal.
 #[derive(Clone)]
@@ -86,6 +88,47 @@ impl Colors {
         }
         all
     }
+}
+
+/// The keys that do something now, from the right, as many as there is room for. Adds what can be
+/// clicked to `areas` and returns where they begin.
+pub fn draw_hints<L: AsRef<str>, A: Copy>(
+    hints: &[(&str, L, A)],
+    place: NSRect,
+    is_active: bool,
+    colors: &Colors,
+    areas: &mut Vec<(NSRect, A)>,
+) -> f64 {
+    let alpha = if is_active { 1.0 } else { 0.45 };
+    let (key_font, font) = (
+        ui::font(12.0, unsafe { NSFontWeightSemibold }),
+        ui::font(12.0, unsafe { NSFontWeightRegular }),
+    );
+    let text = colors.text.colorWithAlphaComponent(alpha);
+    let light = colors.light.colorWithAlphaComponent(alpha);
+    let back = colors.key.colorWithAlphaComponent(alpha);
+    let (y, height) = (place.origin.y, place.size.height);
+    let mut x = place.origin.x + place.size.width;
+    for (key, label, act) in hints.iter().rev() {
+        let label = ui::text(label.as_ref(), &font, &light, NSTextAlignment::Left);
+        let key = ui::text(key, &key_font, &text, NSTextAlignment::Left);
+        let (label_size, key_size) = (label.size(), key.size());
+        let key_width = key_size.width.ceil() + 14.0;
+        let total = key_width + 7.0 + label_size.width.ceil();
+        if x - total < place.origin.x {
+            break;
+        }
+        let start = x - total;
+        let cap = rect(start, y, key_width, height);
+        back.setFill();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(cap, 5.0, 5.0).fill();
+        let middle = |size: NSSize| y + (height - size.height) / 2.0;
+        key.drawAtPoint(NSPoint::new(start + 7.0, middle(key_size)));
+        label.drawAtPoint(NSPoint::new(start + key_width + 7.0, middle(label_size)));
+        areas.push((rect(start, y, total, height), *act));
+        x = start - 18.0;
+    }
+    x + 18.0
 }
 
 /// Text that knows its size and what is where in it.

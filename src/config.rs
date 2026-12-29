@@ -2,6 +2,7 @@
 
 use objc2_foundation::{NSString, NSUserDefaults};
 
+use crate::home::Address;
 use crate::hotkey::Hotkey;
 use crate::limits::Assistant;
 use crate::profile::Profile;
@@ -89,6 +90,10 @@ pub struct Settings {
     pub claude_path: String,
     /// The same for Codex.
     pub codex_path: String,
+    /// The address of Home Assistant. Empty for none.
+    pub home_server: String,
+    /// Whether there is a token for it in the keychain.
+    pub home_token: bool,
     pub dock_icon: bool,
     pub start_at_login: bool,
     /// Whether the tabs come back in their directories after a restart.
@@ -126,6 +131,8 @@ impl Default for Settings {
             preview: false,
             claude_path: String::new(),
             codex_path: String::new(),
+            home_server: String::new(),
+            home_token: false,
             dock_icon: true,
             start_at_login: true,
             restore_tabs: true,
@@ -198,6 +205,11 @@ impl Settings {
         self.assistant.filter(|_| self.ask)
     }
 
+    /// Whom Command-H asks, once there is all it takes.
+    pub fn home(&self) -> Option<Address> {
+        Address::parse(&self.home_server).filter(|_| self.home_token)
+    }
+
     /// Applies whatever a profile specifies and keeps the rest.
     pub fn adopt(&mut self, profile: Profile) {
         self.theme_name = profile.name;
@@ -254,6 +266,8 @@ impl Settings {
             preview: number("showBeforeSending").is_some_and(|v| v != 0.0),
             claude_path: path(prefs, "claudePath"),
             codex_path: path(prefs, "codexPath"),
+            home_server: path(prefs, "homeAssistantServer"),
+            home_token: number("homeAssistantToken").is_some_and(|v| v != 0.0),
             dock_icon: switch("dockIcon"),
             start_at_login: switch("startAtLogin"),
             restore_tabs: switch("restoreTabs"),
@@ -285,6 +299,7 @@ impl Settings {
         for (key, path) in [
             ("claudePath", &self.claude_path),
             ("codexPath", &self.codex_path),
+            ("homeAssistantServer", &self.home_server),
         ] {
             match path.as_str() {
                 "" => prefs.removeObjectForKey(&NSString::from_str(key)),
@@ -306,6 +321,7 @@ impl Settings {
             ("askAI", self.ask),
             ("blackOutSecrets", self.black_out),
             ("showBeforeSending", self.preview),
+            ("homeAssistantToken", self.home_token),
             ("dockIcon", self.dock_icon),
             ("startAtLogin", self.start_at_login),
             ("restoreTabs", self.restore_tabs),
@@ -365,6 +381,8 @@ mod tests {
             assistant: Some(Assistant::Codex),
             claude_path: "~/claude-vm.sh".into(),
             codex_path: "~/codex-vm.sh".into(),
+            home_server: "http://ha.local:8123".into(),
+            home_token: true,
             dock_icon: false,
             start_at_login: false,
             restore_tabs: false,
@@ -383,6 +401,11 @@ mod tests {
         };
         s.save(&prefs);
         assert_eq!(Settings::load(&prefs), Some(s.clone()));
+        assert_eq!(s.home(), Address::parse("ha.local"));
+        s.home_token = false;
+        assert_eq!(s.home(), None);
+        (s.home_server, s.home_token) = (String::new(), true);
+        assert_eq!(s.home(), None);
 
         s.hotkey = None;
         s.claude_path.clear();

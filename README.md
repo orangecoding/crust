@@ -14,7 +14,6 @@
 </p>
 
 <p align="center">
-  <img src="https://github.com/orangecoding/crust/actions/workflows/release.yml/badge.svg" alt="Release">
   <img src="https://img.shields.io/github/v/release/orangecoding/crust" alt="Latest version">
 </p>
 

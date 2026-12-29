@@ -30,6 +30,7 @@ use crate::links;
 use crate::session::{self, Session};
 use crate::settings::Page;
 use crate::talk::{Act, Notice, Partner, Phase, Talk};
+use crate::tour::Shown;
 use crate::ui::{self, bar_color, mods, rect};
 use crate::verdict::Verdict;
 use crate::view::set_pasteboard;
@@ -63,6 +64,8 @@ struct Rows {
 pub struct Ivars {
     /// By the number of the tab.
     talks: RefCell<HashMap<u64, Talk>>,
+    /// The tour shows an example instead.
+    display: RefCell<Shown<Talk>>,
     parts: OnceCell<Parts>,
     rows: Cell<Rows>,
     /// What can be clicked.
@@ -265,8 +268,17 @@ impl AskLine {
         })
     }
 
-    /// Does something with the conversation of the selected tab, if there is one.
+    /// Does something with the conversation on display, if there is one.
     fn with<T>(&self, f: impl FnOnce(&mut Talk) -> T) -> Option<T> {
+        match &mut *self.ivars().display.borrow_mut() {
+            Shown::Own => self.with_own(f),
+            Shown::Nothing => None,
+            Shown::Example(example) => Some(f(example)),
+        }
+    }
+
+    /// The same with that of the selected tab, whatever is on display.
+    fn with_own<T>(&self, f: impl FnOnce(&mut Talk) -> T) -> Option<T> {
         let id = app().active()?.id;
         self.ivars().talks.borrow_mut().get_mut(&id).map(f)
     }
@@ -276,15 +288,25 @@ impl AskLine {
         self.with(|talk| talk.phase).filter(|p| *p != Phase::Away)
     }
 
-    fn has_focus(&self) -> bool {
+    pub fn show(&self, what: Shown<Talk>) {
+        let is_same = what.is_own() && self.ivars().display.borrow().is_own();
+        self.ivars().display.replace(what);
+        if !is_same {
+            self.update();
+        }
+    }
+
+    pub fn has_focus(&self) -> bool {
         let first = self.window().and_then(|w| w.firstResponder());
         let view = first.and_then(|f| f.downcast::<NSView>().ok());
         view.is_some_and(|v| v.isDescendantOf(self))
     }
 
     /// Takes the keyboard, or gives it to the field.
-    fn focus(&self) {
-        let Some(window) = self.window() else { return };
+    pub fn focus(&self) {
+        let Some(window) = self.window().filter(|_| !app().tour().is_open()) else {
+            return;
+        };
         if self.phase() == Some(Phase::Asking) {
             let field = &self.parts().field;
             // Taking it once more would select everything.
@@ -538,7 +560,7 @@ impl AskLine {
     /// conversation.
     pub fn close(&self) {
         let had_focus = self.has_focus();
-        if self.with(Talk::put_away) == Some(false)
+        if self.with_own(Talk::put_away) == Some(false)
             && let Some(session) = app().active()
         {
             self.forget(session.id);
@@ -991,7 +1013,7 @@ impl AskLine {
         areas: &mut Vec<(NSRect, Act)>,
     ) -> f64 {
         // In these the terminal has the keyboard, and the keys work from there.
-        let is_active = talk.phase == Phase::AtPrompt || self.has_focus();
+        let is_active = talk.phase == Phase::AtPrompt || self.has_focus() || app().tour().is_open();
         let place = rect(
             PADDING.0,
             y,

@@ -10,7 +10,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::*;
 use objc2_foundation::*;
 
-use crate::app::app;
+use crate::app::{app, on_main};
 use crate::git::Summary;
 use crate::kube::Context;
 use crate::limits::{Assistant, Limits, Used};
@@ -35,10 +35,20 @@ const KUBE: f64 = 29.0;
 /// Length of the bars for the limits.
 const METER: f64 = 36.0;
 
+/// Stands in for what there is while the tour is here.
+#[derive(Default)]
+pub struct Example {
+    pub kube: Option<Context>,
+    pub git: Option<Summary>,
+}
+
 pub struct Ivars {
     samples: RefCell<VecDeque<Sample>>,
     git: RefCell<Option<Summary>>,
     kube: RefCell<Option<Context>>,
+    example: RefCell<Example>,
+    /// Where the branch and the cluster were drawn last.
+    git_area: Cell<NSRect>,
     kube_area: Cell<NSRect>,
     /// The mouse is on the cluster, or the list of its pods is open.
     is_pointed: Cell<bool>,
@@ -80,7 +90,7 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
-            self.set_pointed(self.is_on_kube(event));
+            self.set_pointed(self.is_on_kube(event) && !app().tour().is_open());
         }
 
         #[unsafe(method(mouseExited:))]
@@ -130,6 +140,8 @@ impl StatusBar {
             samples: RefCell::default(),
             git: RefCell::default(),
             kube: RefCell::default(),
+            example: RefCell::default(),
+            git_area: Cell::default(),
             kube_area: Cell::default(),
             is_pointed: Cell::default(),
             is_open: Cell::default(),
@@ -165,6 +177,11 @@ impl StatusBar {
         }
     }
 
+    pub fn show_example(&self, example: Example) {
+        self.ivars().example.replace(example);
+        self.setNeedsDisplay(true);
+    }
+
     /// The cluster stays lit as long as its pods are listed.
     pub fn set_open(&self, is_open: bool) {
         if self.ivars().is_open.replace(is_open) != is_open {
@@ -176,6 +193,11 @@ impl StatusBar {
         if self.ivars().is_pointed.replace(is_pointed) != is_pointed {
             self.setNeedsDisplay(true);
         }
+    }
+
+    /// Where the branch is, if there is one.
+    pub fn git_area(&self) -> NSRect {
+        self.ivars().git_area.get()
     }
 
     /// Where the cluster is, if there is one.
@@ -214,7 +236,9 @@ impl StatusBar {
 
     /// The names in full, there is not always room for them.
     fn explain_kube(&self) -> Retained<NSString> {
-        let context = self.ivars().kube.borrow().clone().unwrap_or_default();
+        let example = self.ivars().example.borrow().kube.clone();
+        let context = example.or_else(|| self.ivars().kube.borrow().clone());
+        let context = context.unwrap_or_default();
         let namespace = context.namespace.as_deref().unwrap_or("default");
         NSString::from_str(&format!(
             "Kubernetes\nContext: {}\nCluster: {}\nNamespace: {namespace}\nClick for the pods",
@@ -250,8 +274,9 @@ impl StatusBar {
 
         let ansi = settings.theme.ansi;
         let (red, yellow, green) = (ansi[9], ansi[11], ansi[10]);
+        let example = self.ivars().example.borrow();
         let git = self.ivars().git.borrow();
-        let git = git.as_ref().map(|summary| {
+        let git = example.git.as_ref().or(git.as_ref()).map(|summary| {
             let numbers = summary.numbers();
             let branch = width(&summary.branch).min(BRANCH);
             // Icon, branch and numbers with the gaps the pen leaves.
@@ -260,7 +285,7 @@ impl StatusBar {
         });
         let git_total = git.as_ref().map_or(0.0, |g| g.3);
         let kube = self.ivars().kube.borrow();
-        let kube = kube.as_ref().map(|context| {
+        let kube = example.kube.as_ref().or(kube.as_ref()).map(|context| {
             let label = context.label();
             let name = width(&label).min(BRANCH);
             (context, label, name)
@@ -324,6 +349,7 @@ impl StatusBar {
         ];
         let [kube_room, git_room] = share(edge - after_clock, names);
         let mut start = edge;
+        let mut git_area = NSRect::ZERO;
         if let Some((summary, numbers, branch, total)) = &git
             && let Some(room) = git_room
         {
@@ -334,7 +360,10 @@ impl StatusBar {
             } else {
                 yellow
             };
-            start -= total - branch + room;
+            let whole = total - branch + room;
+            start -= whole;
+            // Without the gap the pen leaves behind, but with some room on both sides.
+            git_area = rect(start - 6.0, 0.0, whole + 3.0, bounds.size.height);
             pen.x = start;
             pen.icon("arrow.triangle.branch", tint);
             pen.place(&summary.branch, room, tint);
@@ -351,7 +380,6 @@ impl StatusBar {
                 ansi[12]
             };
             start -= KUBE + room;
-            // Without the gap the pen leaves behind, but with some room on both sides.
             kube_area = rect(start - 6.0, 0.0, KUBE + room + 3.0, bounds.size.height);
             let light = match (self.ivars().is_open.get(), self.ivars().is_pointed.get()) {
                 (true, _) => 0.16,
@@ -365,7 +393,12 @@ impl StatusBar {
             pen.icon("helm", tint);
             pen.place(label, room, tint);
         }
+        let iv = self.ivars();
+        let before = (iv.git_area.replace(git_area), iv.kube_area.get());
         self.place_tooltips(limits_area, kube_area);
+        if before != (git_area, kube_area) && app().tour().is_open() {
+            on_main(|app| app.tour().follow());
+        }
     }
 
     /// CPU, memory, network and time.

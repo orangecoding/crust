@@ -189,6 +189,9 @@ define_class!(
 
         #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
+            if app().tour().is_open() {
+                return;
+            }
             let cursor = if self.ivars().hover.borrow().is_some() {
                 NSCursor::pointingHandCursor()
             } else {
@@ -343,6 +346,9 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
+            if app().tour().is_open() {
+                return;
+            }
             self.look_for_link(mods(event).cmd, event.locationInWindow());
             self.report_mouse(event, MouseKind::Move, 0);
         }
@@ -394,7 +400,9 @@ define_class!(
     unsafe impl NSDraggingDestination for TerminalView {
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if app().active().is_none() || file_paths(&info.draggingPasteboard()).is_empty() {
+            // The search for a place to drop something looks through the tour.
+            let is_ready = app().active().is_some() && !app().tour().is_open();
+            if !is_ready || file_paths(&info.draggingPasteboard()).is_empty() {
                 return NSDragOperation::None;
             }
             // Never as a move, the file stays where it is.

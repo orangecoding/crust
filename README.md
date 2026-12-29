@@ -88,9 +88,11 @@ You need a Mac with Apple silicon and macOS 14 or later.
 xattr -d com.apple.quarantine /Applications/Crust.app
 ```
 
-There is no hotkey yet. Open the settings with Cmd+Comma, click the field at the top of "Window" and press the one you want.
+There is no hotkey yet. The tour at the first start asks for one at the end. If you skip that, open the settings with Cmd+Comma, click the field at the top of "Window" and press the one you want.
 
 ## First start
+
+A short tour shows what is where: the questions, Home Assistant, the pods and the git branch, and how to set up the first two. What you see there are examples, nothing is sent and nothing runs. It comes once, and Esc ends it. To see it again, choose "Show Tour" in the menu "Crust", or in the one of the icon in the menu bar if you have switched off the Dock icon.
 
 Crust looks for your existing setup and takes over colors, font and transparency: from the default iTerm2 profile if there is one, otherwise from the default profile of Terminal.app. Later you can import an `.itermcolors` or `.terminal` file in the settings. Whatever your shell sets up itself (prompt, `LS_COLORS` and so on) works as usual, because every tab starts your login shell.
 
@@ -100,7 +102,7 @@ Any key together with Cmd, Ctrl or Option works. The F keys and the key left of 
 
 How the window comes and goes is up to you. It can do so without any animation, with a short fade, or with a bit of a show: a black hole bends the window and swallows it, or it bursts into its pixels and puts itself together again. Both take 0.9 seconds, and a slider in the settings changes that. The picture of the black hole is computed by following light rays around it, so the bent disk, the bright ring and the brighter left side are not painted. The keyboard goes back to the other app right away, not when the show is over. If "Reduce motion" is on in macOS, both become a fade.
 
-If you only ever use the hotkey, you can switch off the Dock icon in the settings. macOS then takes away the menus and the entry in Cmd+Tab too, so Crust puts an icon at the right of the menu bar instead. It brings back the window and leads to the settings and to the version number. All the keys below still work.
+If you only ever use the hotkey, you can switch off the Dock icon in the settings. macOS then takes away the menus and the entry in Cmd+Tab too, so Crust puts an icon at the right of the menu bar instead. It brings back the window and leads to the settings, the tour and the version number. All the keys below still work.
 
 ## Tabs
 

@@ -19,7 +19,8 @@ use crate::kubectl::{self, Answer, Asking, Question};
 use crate::pods::{Act, Health, Ink, Place, Pod, PodList, inks};
 use crate::session::login_shell;
 use crate::theme::Theme;
-use crate::ui::{self, bar_color, color, draw_text, mods, rect};
+use crate::tour::Shown;
+use crate::ui::{self, bar_color, color, draw_text, height_of, mods, rect};
 use crate::view::set_pasteboard;
 
 /// Around everything, sideways and up.
@@ -42,6 +43,8 @@ const LINE: f64 = 17.0;
 #[derive(Default)]
 pub struct Ivars {
     list: RefCell<Option<PodList>>,
+    /// The tour shows an example instead.
+    display: RefCell<Shown<PodList>>,
     parts: OnceCell<Parts>,
     /// The questions on their way, for the list and for a config, and the number of the last one.
     /// Answers to earlier ones are of no use any more.
@@ -208,7 +211,9 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
-            self.set_hover(self.act_at(event));
+            if !app().tour().is_open() {
+                self.set_hover(self.act_at(event));
+            }
         }
 
         #[unsafe(method(mouseExited:))]
@@ -320,18 +325,49 @@ impl PodView {
         })
     }
 
-    /// Does something with the list, if it is open.
+    /// Does something with the list on display, if there is one.
     fn with<T>(&self, f: impl FnOnce(&mut PodList) -> T) -> Option<T> {
-        self.ivars().list.borrow_mut().as_mut().map(f)
+        match &mut *self.ivars().display.borrow_mut() {
+            Shown::Own => self.ivars().list.borrow_mut().as_mut().map(f),
+            Shown::Nothing => None,
+            Shown::Example(example) => Some(f(example)),
+        }
     }
 
-    /// Looks at the list, if it is open.
+    /// Looks at the list on display, if there is one.
     pub fn list<T>(&self, f: impl FnOnce(&PodList) -> T) -> Option<T> {
+        match &*self.ivars().display.borrow() {
+            Shown::Own => self.own(f),
+            Shown::Nothing => None,
+            Shown::Example(example) => Some(f(example)),
+        }
+    }
+
+    /// Looks at the list with the pods of the user, whatever is on display.
+    fn own<T>(&self, f: impl FnOnce(&PodList) -> T) -> Option<T> {
         self.ivars().list.borrow().as_ref().map(f)
     }
 
     pub fn is_open(&self) -> bool {
-        self.ivars().list.borrow().is_some()
+        self.list(|_| ()).is_some()
+    }
+
+    /// Whether there is a list with the pods of the user, whatever is on display.
+    fn has_own(&self) -> bool {
+        self.own(|_| ()).is_some()
+    }
+
+    fn is_example(&self) -> bool {
+        self.ivars().display.borrow().is_example()
+    }
+
+    pub fn show(&self, what: Shown<PodList>) {
+        let is_same = what.is_own() && self.ivars().display.borrow().is_own();
+        self.ivars().display.replace(what);
+        if !is_same {
+            self.update();
+            self.show_choice();
+        }
     }
 
     fn has_config(&self) -> bool {
@@ -345,8 +381,10 @@ impl PodView {
     }
 
     /// Takes the keyboard, or gives it to the part that needs it now.
-    fn focus(&self) {
-        let Some(window) = self.window() else { return };
+    pub fn focus(&self) {
+        let Some(window) = self.window().filter(|_| !app().tour().is_open()) else {
+            return;
+        };
         let Parts { field, page, .. } = self.parts();
         if self.has_config() {
             window.makeFirstResponder(Some(page));
@@ -393,15 +431,15 @@ impl PodView {
             list.place == new
         };
         match place {
-            _ if !self.is_open() => {}
-            Some(place) if self.list(|list| same(list, &place)) == Some(true) => {}
+            _ if !self.has_own() => {}
+            Some(place) if self.own(|list| same(list, &place)) == Some(true) => {}
             Some(place) => self.open(place),
             None => self.close(),
         }
     }
 
     fn ask(&self) {
-        let Some(place) = self.list(|list| list.place.clone()) else {
+        let Some(place) = self.own(|list| list.place.clone()) else {
             return;
         };
         let number = self.ivars().asked.get() + 1;
@@ -412,7 +450,7 @@ impl PodView {
     }
 
     fn heard(&self, number: u64, answer: Answer) {
-        if self.ivars().asked.get() != number || !self.is_open() {
+        if self.ivars().asked.get() != number || !self.has_own() {
             return;
         }
         let heard = match answer {
@@ -427,20 +465,22 @@ impl PodView {
             Answer::Failed(failure) => Err(failure),
             Answer::Config(_) => return,
         };
-        self.with(|list| list.hear(heard));
+        if let Some(list) = &mut *self.ivars().list.borrow_mut() {
+            list.hear(heard);
+        }
         self.update();
         self.refresh_later(number);
     }
 
     fn refresh_later(&self, number: u64) {
-        let Some(Some(pause)) = self.list(PodList::refreshes) else {
+        let Some(Some(pause)) = self.own(PodList::refreshes) else {
             return;
         };
         let soon = dispatch2::DispatchTime::NOW.time(pause.as_nanos() as i64);
         let _ = DispatchQueue::main().after(soon, move || {
             let Some(app) = try_app() else { return };
             let view = app.pods();
-            if view.ivars().asked.get() != number || !view.is_open() {
+            if view.ivars().asked.get() != number || !view.has_own() {
                 return;
             }
             let window = view.window();
@@ -467,8 +507,11 @@ impl PodView {
                 Answer::Pods { .. } => return,
             };
             on_main(move |app| {
-                app.pods().with(|list| list.hear_config(&name, text));
-                app.pods().update();
+                let view = app.pods();
+                if let Some(list) = &mut *view.ivars().list.borrow_mut() {
+                    list.hear_config(&name, text);
+                }
+                view.update();
             });
         };
         let asking = Asking::new(question, place, shell(), tell);
@@ -498,7 +541,7 @@ impl PodView {
 
     /// Takes the list away and stops asking.
     pub fn close(&self) {
-        if !self.is_open() {
+        if !self.has_own() {
             return;
         }
         let had_focus = self.has_focus();
@@ -719,7 +762,8 @@ impl PodView {
             .unwrap_or_default();
         let has_config = self.has_config();
         let has_rows = count > 0 && !has_config;
-        field.setHidden(!has_rows);
+        // Nobody can type there during the tour.
+        field.setHidden(!has_rows || self.is_example());
         around_rows.setHidden(!has_rows);
         scroll.setHidden(!has_config);
         let below = ABOVE_HINTS + HINTS + PADDING.1;
@@ -836,7 +880,8 @@ impl PodView {
             }
             if list.has_rows() || list.config().is_some() {
                 let place = rect(PADDING.0, height - PADDING.1 - HINTS, inner, HINTS);
-                let end = draw_hints(&list.hints(), place, self.has_focus(), &colors, &mut areas);
+                let is_active = self.has_focus() || app().tour().is_open();
+                let end = draw_hints(&list.hints(), place, is_active, &colors, &mut areas);
                 let x = PADDING.0 + INSET;
                 let area = rect(x, place.origin.y, (end - x - 12.0).max(0.0), HINTS);
                 let note = ui::text(&list.footnote(), &regular(), &colors.light, LEFT);
@@ -880,7 +925,7 @@ impl PodView {
             icon.drawInRect(rect(x, y, size.width, size.height));
         }
         let mut end = PADDING.0 + inner;
-        if has_rows {
+        if has_rows && !self.is_example() {
             let frame = field_frame(width);
             end = frame.origin.x - 12.0;
             if list.can_retry() {
@@ -995,6 +1040,9 @@ impl PodRows {
 
     /// The row below the mouse is the chosen one, and a button there lights up.
     fn point(&self, event: &NSEvent) {
+        if app().tour().is_open() {
+            return;
+        }
         let view = app().pods();
         let row = self.row(event);
         let at = self.convertPoint_fromView(event.locationInWindow(), None);
@@ -1262,15 +1310,6 @@ fn breaking(text: &NSAttributedString, mode: NSLineBreakMode) -> Retained<NSAttr
     // SAFETY: The attribute gets a value of the type it is documented with.
     unsafe { whole.addAttribute_value_range(NSParagraphStyleAttributeName, &style, all) };
     Retained::into_super(whole)
-}
-
-fn height_of(text: &NSAttributedString, width: f64) -> f64 {
-    let room = NSSize::new(width.max(1.0), 1.0e6);
-    let options = NSStringDrawingOptions::UsesLineFragmentOrigin;
-    text.boundingRectWithSize_options(room, options)
-        .size
-        .height
-        .ceil()
 }
 
 /// Draws one line, vertically centered.

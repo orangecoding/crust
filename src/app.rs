@@ -41,6 +41,8 @@ use crate::stage::{Kit, Later, Stage};
 use crate::statusbar::{self, StatusBar};
 use crate::tabbar::{Tab, TabBar};
 use crate::talk::{Notice, Phase};
+use crate::tour::Stop;
+use crate::tourview::TourView;
 use crate::ui::{self, rect};
 use crate::updates::{self, Update};
 use crate::vault::Vault;
@@ -48,6 +50,8 @@ use crate::view::{TerminalView, color_reply, set_pasteboard};
 
 /// How often the status bar updates.
 const INTERVAL: f64 = 2.0;
+/// The window cannot be made smaller than this.
+pub const SMALLEST: NSSize = NSSize::new(360.0, 180.0);
 /// How often to see whether it is time to look for a new version. The Mac may have slept.
 const LOOK: f64 = 600.0;
 /// Tabs to bring back at most. More would only be a sign of something broken.
@@ -89,6 +93,8 @@ pub struct App {
     home_line: Retained<HomeLine>,
     /// The pods of the cluster in the status bar, also there.
     pods: Retained<PodView>,
+    /// Above everything else.
+    tour: Retained<TourView>,
     /// The token for Home Assistant.
     vault: Vault,
     /// How the connection to it is, and how many times that was tried.
@@ -204,7 +210,9 @@ impl App {
         let prefs = NSUserDefaults::standardUserDefaults();
         // Holding a key repeats it instead of offering accents.
         prefs.setBool_forKey(false, ns_string!("ApplePressAndHoldEnabled"));
-        let settings = Settings::load(&prefs).unwrap_or_else(|| {
+        let saved = Settings::load(&prefs);
+        let is_new = saved.is_none();
+        let settings = saved.unwrap_or_else(|| {
             let mut s = Settings::first(&prefs);
             if let Some(profile) = profile::installed() {
                 s.adopt(profile);
@@ -235,7 +243,7 @@ impl App {
         window.setAppearance(
             NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref(),
         );
-        window.setContentMinSize(NSSize::new(360.0, 180.0));
+        window.setContentMinSize(SMALLEST);
         window.setAcceptsMouseMovedEvents(true);
         // Appears on the space the user is looking at, not where it was last.
         window.setCollectionBehavior(
@@ -253,6 +261,7 @@ impl App {
             ask_line: AskLine::new(mtm),
             home_line: HomeLine::new(mtm),
             pods: PodView::new(mtm),
+            tour: TourView::new(mtm),
             // Every program that contains this has its own, also the test.
             vault: Vault::new(&format!(
                 "{} Home Assistant",
@@ -318,6 +327,7 @@ impl App {
             &app.ask_line,
             &app.home_line,
             &app.pods,
+            &app.tour,
         ] {
             root.addSubview(part);
         }
@@ -332,6 +342,10 @@ impl App {
         app.in_background.set(hidden);
         if !hidden {
             app.show();
+        }
+        // Only once. From now on there are settings.
+        if is_new && !hidden {
+            app.show_tour();
         }
         // Comes after the window, which does not need to wait for it.
         let _ = app.menu_items.set(build_menu(mtm));
@@ -365,11 +379,8 @@ impl App {
             .bounds()
             .size;
         let settings = self.settings.borrow();
-        let bottom = if settings.status_bar {
-            statusbar::HEIGHT
-        } else {
-            0.0
-        };
+        let has_bar = settings.status_bar || self.tour.needs_status_bar();
+        let bottom = if has_bar { statusbar::HEIGHT } else { 0.0 };
         let (w, h, top) = (size.width, size.height, self.title_height);
         let stretch = NSAutoresizingMaskOptions::ViewWidthSizable;
         self.tab_bar
@@ -383,7 +394,7 @@ impl App {
         for line in lines {
             line.setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewMaxYMargin);
         }
-        self.status_bar.setHidden(!settings.status_bar);
+        self.status_bar.setHidden(!has_bar);
         drop(settings);
         // The terminal keeps the larger part. Those that are closed need nothing.
         let most = ((h - top - bottom) * 0.6).floor();
@@ -406,6 +417,10 @@ impl App {
         self.view
             .setFrameSize(NSSize::new(w, (h - top - bottom).max(1.0)));
         self.keep_in_view();
+        self.tour
+            .setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewHeightSizable);
+        self.tour.setFrame(rect(0.0, 0.0, w, h));
+        self.tour.follow();
     }
 
     /// Moves the terminal up as far as it takes to see the last line above the line that asks.
@@ -431,6 +446,35 @@ impl App {
 
     pub fn pods(&self) -> &PodView {
         &self.pods
+    }
+
+    pub fn tour(&self) -> &TourView {
+        &self.tour
+    }
+
+    /// Shows new users what there is, and everybody else who asks for it.
+    pub fn show_tour(&self) {
+        // Even if it is visible, another window may be in front of it.
+        self.show();
+        self.tour.begin(Stop::Welcome);
+    }
+
+    /// What would change something behind the tour has to wait until it is over.
+    fn may_do(&self, action: Sel) -> bool {
+        let waits = [
+            sel!(ask:),
+            sel!(askHome:),
+            sel!(newTab:),
+            sel!(reopenTab:),
+            sel!(renameTab:),
+            sel!(nextTab:),
+            sel!(previousTab:),
+            sel!(selectTab:),
+            sel!(clearBuffer:),
+        ];
+        // This one can also be about another window.
+        let closes_tab = action == sel!(closeTab:) && self.window.isKeyWindow();
+        !self.tour.is_open() || !closes_tab && !waits.contains(&action)
     }
 
     pub fn status_bar(&self) -> &StatusBar {
@@ -524,6 +568,7 @@ impl App {
         if let Some(w) = self.settings_window.get() {
             w.refresh(&self.settings.borrow(), self.limits_answer.get());
         }
+        self.tour.refresh();
     }
 
     /// Opens the settings, at a certain tab or where they were last.
@@ -536,6 +581,7 @@ impl App {
             window.select(page);
         }
         self.show_alone(|_| window.show());
+        self.tour.step_aside();
     }
 
     /// Shows a window without the terminal, since the icon in the menu bar can be used from any
@@ -1066,9 +1112,13 @@ impl App {
         }
     }
 
-    /// Gives the keyboard back to the terminal.
+    /// Gives the keyboard back to the terminal, or to the tour in front of it.
     pub fn focus_terminal(&self) {
-        self.window.makeFirstResponder(Some(&self.view));
+        if self.tour.is_open() {
+            self.tour.focus();
+        } else {
+            self.window.makeFirstResponder(Some(&self.view));
+        }
     }
 
     /// Opens the tabs of last time, or a single new one.
@@ -1158,6 +1208,11 @@ impl App {
     }
 
     pub fn select_tab(&self, i: usize) {
+        // Whoever goes to a tab, or opens one, wants to do something there. Those who are signing in
+        // get the rest of the tour after that, whichever tab they are in.
+        if self.tour.is_open() {
+            self.tour.end();
+        }
         self.home_line.leave();
         self.turn_to(i);
     }
@@ -1184,7 +1239,7 @@ impl App {
             self.seen();
         }
         if !self.pods.has_focus() {
-            self.window.makeFirstResponder(Some(&self.view));
+            self.focus_terminal();
         }
         self.ask_line.update();
         self.ask_line.selected();
@@ -1247,6 +1302,7 @@ impl App {
         let left = self.tabs.borrow().len();
         if left == 0 {
             // Whoever closes everything wants to begin anew.
+            self.tour.end();
             self.save_tabs();
             self.window.orderOut(None);
             return;
@@ -1597,7 +1653,11 @@ impl App {
         if now != known {
             self.limits.borrow_mut().touch();
         }
-        if wanted {
+        let waits = self.tour.waits();
+        if waits {
+            self.limits.borrow_mut().touch();
+        }
+        if wanted || waits {
             self.ask_limits();
         }
     }
@@ -1657,6 +1717,10 @@ impl App {
         }
     }
 
+    pub fn limits_answer(&self) -> limits::Answer {
+        self.limits_answer.get()
+    }
+
     /// Looks again whether the assistant can be used, unless that is known already.
     pub fn check_assistant(&self) {
         if !matches!(self.limits_answer.get(), limits::Answer::Known(_)) {
@@ -1688,8 +1752,12 @@ impl App {
                 .map(|a| a.command(s.assistant_path(), a.login()))
         };
         self.show();
+        let is_in_tour = self.tour.is_open();
         if let Some((tab, command)) = self.add_tab(None).zip(command) {
             tab.connection.borrow_mut().prepare(command);
+        }
+        if is_in_tour {
+            self.tour.leave_to_sign_in();
         }
     }
 
@@ -1722,6 +1790,9 @@ impl App {
         }
         self.limits_answer.set(answer);
         self.show_limits();
+        if self.tour.waits() && matches!(answer, limits::Answer::Known(_)) {
+            self.tour.begin(Stop::Ask);
+        }
     }
 
     // Home Assistant
@@ -1825,6 +1896,8 @@ impl App {
     fn measure(&self) {
         if self.settings.borrow().status_bar {
             self.status_bar.push(self.sampler.borrow_mut().sample());
+        }
+        if self.settings.borrow().status_bar || self.tour.waits() {
             self.watch_limits();
         }
         for session in &*self.tabs.borrow() {
@@ -1836,6 +1909,13 @@ impl App {
     fn focus_changed(&self, focused: bool) {
         if focused {
             self.seen();
+            self.tour.come_back();
+            // Signing in happens in the browser.
+            if self.tour.waits() {
+                self.check_assistant();
+            }
+        } else {
+            self.tour.stop_recording();
         }
         if let Some(session) = self.active() {
             session.focus_changed(focused);
@@ -1877,6 +1957,10 @@ define_class!(
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
             if try_app().is_none_or(|a| a.may_end_all("Quit")) {
+                // The size of the window is about to be saved.
+                if let Some(app) = try_app() {
+                    app.tour.end();
+                }
                 if let Some(app) = try_app().filter(|a| !a.tabs.borrow().is_empty()) {
                     app.save_tabs();
                 }
@@ -1941,6 +2025,7 @@ define_class!(
         fn window_should_close(&self, _: &NSWindow) -> bool {
             let close = app().may_end_all("Close");
             if close {
+                app().tour.end();
                 app().tabs.borrow_mut().clear();
                 app().save_tabs();
             }
@@ -2031,7 +2116,22 @@ define_class!(
                 (_, true) => Some(Page::Home),
                 _ => None,
             };
+            let page = match app.tour.stop() {
+                Some(Stop::Ask) => Some(Page::Ai),
+                Some(Stop::Home) => Some(Page::Home),
+                _ => page,
+            };
             app.open_settings(page);
+        }
+
+        #[unsafe(method(showTour:))]
+        fn show_tour(&self, _: Option<&AnyObject>) {
+            app().show_tour();
+        }
+
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            item.action().is_none_or(|action| app().may_do(action))
         }
 
         #[unsafe(method(ask:))]
@@ -2175,6 +2275,7 @@ fn menu_icon(mtm: MainThreadMarker) -> Retained<NSStatusItem> {
         news_item(mtm),
         NSMenuItem::separatorItem(mtm),
         menu_item(mtm, "Settings…", sel!(openSettings:), ","),
+        menu_item(mtm, "Show Tour", sel!(showTour:), ""),
         NSMenuItem::separatorItem(mtm),
         menu_item(mtm, "Quit Crust", sel!(terminate:), "q"),
         NSMenuItem::separatorItem(mtm),
@@ -2219,6 +2320,7 @@ fn build_menu(mtm: MainThreadMarker) -> MenuItems {
             news_item(mtm),
             line(),
             item("Settings…", sel!(openSettings:), ","),
+            item("Show Tour", sel!(showTour:), ""),
             line(),
             hide.clone(),
             hide_others,

@@ -19,7 +19,7 @@ use crate::input::Mods;
 use crate::limits::{self, Answer, Assistant, Light};
 use crate::profile;
 use crate::session;
-use crate::theme::Theme;
+use crate::theme::{Rgb, Theme};
 use crate::ui::{self, mods, rect};
 use crate::view::set_pasteboard;
 
@@ -821,7 +821,7 @@ impl SettingsWindow {
 
         let p = on(Page::Window);
         p.label("Hotkey", 22.0);
-        let recorder = Recorder::new(mtm);
+        let recorder = Recorder::new(mtm, false);
         p.add(&recorder, FIELD, 20.0, 170.0, 28.0);
         p.button("Remove", sel!(clearHotkey:), FIELD + 176.0, 20.0, 90.0);
         p.hint("Shows and hides the window from anywhere.", 50.0);
@@ -1166,6 +1166,8 @@ pub struct RecorderIvars {
     /// Whether the last key was not usable.
     refused: Cell<bool>,
     label: RefCell<Option<String>>,
+    /// The card there has the colors of the terminal, and more room for words.
+    is_in_tour: bool,
 }
 
 define_class!(
@@ -1187,10 +1189,7 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
-            if let Some(window) = self.window() {
-                window.makeFirstResponder(Some(self));
-            }
-            self.set_recording(true);
+            self.begin();
         }
 
         #[unsafe(method(resignFirstResponder))]
@@ -1203,6 +1202,8 @@ define_class!(
         fn key_down(&self, event: &NSEvent) {
             if self.ivars().recording.get() {
                 self.record(event);
+            } else {
+                app().tour().handle_key(event);
             }
         }
 
@@ -1228,20 +1229,32 @@ define_class!(
             let recording = self.ivars().recording.get();
             let area = rect(1.0, 1.0, bounds.size.width - 2.0, bounds.size.height - 2.0);
             let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(area, 6.0, 6.0);
-            NSColor::controlBackgroundColor().setFill();
+            let is_in_tour = self.ivars().is_in_tour;
+            let (fill, edge) = if is_in_tour {
+                let theme = app().settings().theme.clone();
+                let dark = theme.bg.mix(Rgb(0, 0, 0), 0.18);
+                (ui::color(dark, 1.0), ui::color(theme.ansi[12], 1.0))
+            } else if recording {
+                (NSColor::controlBackgroundColor(), NSColor::controlAccentColor())
+            } else {
+                (NSColor::controlBackgroundColor(), NSColor::separatorColor())
+            };
+            fill.setFill();
             shape.fill();
-            let accent = NSColor::controlAccentColor();
-            let edge = if recording { accent } else { NSColor::separatorColor() };
             edge.setStroke();
             shape.setLineWidth(if recording { 2.0 } else { 1.0 });
             shape.stroke();
 
             let label = self.ivars().label.borrow();
             let prompt = hotkey::prompt(self.ivars().held.get(), self.ivars().refused.get());
+            let invitation = match is_in_tour {
+                true => "Click here, then press a key",
+                false => "Click to record",
+            };
             let (text, color) = match (&*label, recording) {
                 (_, true) => (prompt.as_str(), NSColor::secondaryLabelColor()),
                 (Some(l), _) => (l.as_str(), NSColor::labelColor()),
-                (None, _) => ("Click to record", NSColor::secondaryLabelColor()),
+                (None, _) => (invitation, NSColor::secondaryLabelColor()),
             };
             let font = ui::font(13.0, unsafe { NSFontWeightRegular });
             ui::draw_text(text, &font, &color, NSTextAlignment::Center, bounds);
@@ -1250,17 +1263,28 @@ define_class!(
 );
 
 impl Recorder {
-    fn new(mtm: MainThreadMarker) -> Retained<Recorder> {
-        let this = Self::alloc(mtm).set_ivars(RecorderIvars::default());
+    pub fn new(mtm: MainThreadMarker, is_in_tour: bool) -> Retained<Recorder> {
+        let this = Self::alloc(mtm).set_ivars(RecorderIvars {
+            is_in_tour,
+            ..RecorderIvars::default()
+        });
         unsafe { msg_send![super(this), init] }
     }
 
-    fn show_key(&self, label: Option<String>) {
+    pub fn show_key(&self, label: Option<String>) {
         self.ivars().label.replace(label);
         self.setNeedsDisplay(true);
     }
 
-    fn set_recording(&self, on: bool) {
+    /// As if it had been clicked.
+    pub fn begin(&self) {
+        if let Some(window) = self.window() {
+            window.makeFirstResponder(Some(self));
+        }
+        self.set_recording(true);
+    }
+
+    pub fn set_recording(&self, on: bool) {
         if self.ivars().recording.replace(on) != on {
             // The current hotkey would otherwise hide the window instead of being recorded.
             app().pause_hotkey(on);

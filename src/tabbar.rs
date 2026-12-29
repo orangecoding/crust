@@ -129,7 +129,9 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
-            self.set_hover(self.tab_at(self.position(event).x));
+            if !app().tour().is_open() {
+                self.set_hover(self.tab_at(self.position(event).x));
+            }
         }
 
         #[unsafe(method(mouseExited:))]

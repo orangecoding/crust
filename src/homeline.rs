@@ -24,7 +24,8 @@ use crate::home::{Asking, Event, Request};
 use crate::homechat::{Act, HomeChat};
 use crate::input::key;
 use crate::settings::Page;
-use crate::ui::{bar_color, mods, rect};
+use crate::tour::Shown;
+use crate::ui::{self, bar_color, mods, rect};
 
 /// Around everything, sideways and up.
 const PADDING: (f64, f64) = (16.0, 14.0);
@@ -41,6 +42,8 @@ const PAUSE: Duration = Duration::from_millis(120);
 pub struct Ivars {
     /// By the number of the tab.
     chats: RefCell<HashMap<u64, HomeChat>>,
+    /// The tour shows an example instead.
+    display: RefCell<Shown<HomeChat>>,
     parts: OnceCell<Parts>,
     /// Upper edges of the row to type in, if there is one, and of the hints.
     rows: Cell<(Option<f64>, f64)>,
@@ -224,13 +227,22 @@ impl HomeLine {
         })
     }
 
-    /// Does something with the conversation of the selected tab, if there is one.
+    /// Does something with the conversation on display, if there is one.
     fn with<T>(&self, f: impl FnOnce(&mut HomeChat) -> T) -> Option<T> {
+        match &mut *self.ivars().display.borrow_mut() {
+            Shown::Own => self.with_own(f),
+            Shown::Nothing => None,
+            Shown::Example(example) => Some(f(example)),
+        }
+    }
+
+    /// The same with that of the selected tab, whatever is on display.
+    fn with_own<T>(&self, f: impl FnOnce(&mut HomeChat) -> T) -> Option<T> {
         let id = app().active()?.id;
         self.ivars().chats.borrow_mut().get_mut(&id).map(f)
     }
 
-    /// Looks at the conversation of the selected tab, if there is one.
+    /// Looks at the conversation on display, if there is one.
     pub fn chat<T>(&self, f: impl FnOnce(&HomeChat) -> T) -> Option<T> {
         self.with(|chat| f(chat))
     }
@@ -239,15 +251,25 @@ impl HomeLine {
         self.chat(|chat| chat.is_open) == Some(true)
     }
 
-    fn has_focus(&self) -> bool {
+    pub fn show(&self, what: Shown<HomeChat>) {
+        let is_same = what.is_own() && self.ivars().display.borrow().is_own();
+        self.ivars().display.replace(what);
+        if !is_same {
+            self.update();
+        }
+    }
+
+    pub fn has_focus(&self) -> bool {
         let first = self.window().and_then(|w| w.firstResponder());
         let view = first.and_then(|f| f.downcast::<NSView>().ok());
         view.is_some_and(|v| v.isDescendantOf(self))
     }
 
     /// Takes the keyboard, or gives it to the field.
-    fn focus(&self) {
-        let Some(window) = self.window() else { return };
+    pub fn focus(&self) {
+        let Some(window) = self.window().filter(|_| !app().tour().is_open()) else {
+            return;
+        };
         if self.chat(|chat| chat.waiting.is_none()) == Some(true) {
             let field = &self.parts().field;
             // Taking it once more would select everything.
@@ -387,11 +409,11 @@ impl HomeLine {
     /// Takes the line away. Command-H goes on with the conversation, and an answer that is still on
     /// its way will be there then.
     pub fn close(&self) {
-        if !self.is_open() {
+        if self.with_own(|chat| chat.is_open) != Some(true) {
             return;
         }
         let had_focus = self.has_focus();
-        self.with(|chat| chat.is_open = false);
+        self.with_own(|chat| chat.is_open = false);
         self.update();
         if had_focus {
             app().focus_terminal();
@@ -479,7 +501,7 @@ impl HomeLine {
     /// The tab is about to change.
     pub fn leave(&self) {
         let has_focus = self.has_focus();
-        self.with(|chat| chat.has_keyboard = has_focus);
+        self.with_own(|chat| chat.has_keyboard = has_focus);
     }
 
     /// Takes the keyboard after a change of the tab, if the user was typing here before. Otherwise
@@ -626,7 +648,8 @@ impl HomeLine {
             }
             y += row;
         }
-        field.setHidden(draft.is_none());
+        // Without the keyboard, its text would sit a little lower than the prompt.
+        field.setHidden(draft.is_none() || self.ivars().display.borrow().is_example());
         rows.1 = y + GAP;
         self.ivars().rows.set(rows);
         y + GAP + HINTS + PADDING.1
@@ -648,12 +671,19 @@ impl HomeLine {
 
         let (field, hints) = self.ivars().rows.get();
         if let Some(y) = field {
-            prompt(&colors, &font, None).drawAtPoint(NSPoint::new(PADDING.0, y));
+            let prompt = prompt(&colors, &font, None);
+            prompt.drawAtPoint(NSPoint::new(PADDING.0, y));
+            if let Shown::Example(example) = &*self.ivars().display.borrow() {
+                let at = NSPoint::new(PADDING.0 + prompt.size().width, y);
+                ui::text(&example.draft, &font, &colors.text, NSTextAlignment::Left)
+                    .drawAtPoint(at);
+            }
         }
         let mut areas = Vec::new();
         let place = rect(PADDING.0, hints, inner, HINTS);
         let keys = self.chat(HomeChat::hints).unwrap_or_default();
-        draw_hints(&keys, place, self.has_focus(), &colors, &mut areas);
+        let is_active = self.has_focus() || app().tour().is_open();
+        draw_hints(&keys, place, is_active, &colors, &mut areas);
         let before = self.ivars().areas.replace(areas);
         if *self.ivars().areas.borrow() != before
             && let Some(window) = self.window()

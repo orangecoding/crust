@@ -120,8 +120,8 @@ impl Default for Settings {
             theme: Theme::GLAS,
             font: "Menlo-Regular".into(),
             font_size: 11.0,
-            opacity: 0.75,
-            blur: 20.0,
+            opacity: 0.8,
+            blur: 45.0,
             status_bar: true,
             kube: true,
             assistant: Some(Assistant::default()),
@@ -451,6 +451,14 @@ mod tests {
         assert!(old.dock_icon && old.animation == Animation::Fade);
         assert_eq!(old.durations[2], Settings::default().durations[2]);
         prefs.removePersistentDomainForName(&suite);
+    }
+
+    #[test]
+    fn a_first_start_is_see_through_and_calm() {
+        let suite = NSString::from_str(&format!("crust-first-{}", std::process::id()));
+        let prefs = NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&suite));
+        let new = Settings::first(&prefs.unwrap());
+        assert_eq!((new.opacity, new.blur), (0.8, 45.0));
     }
 
     #[test]

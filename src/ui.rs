@@ -70,6 +70,16 @@ pub fn draw_text(
     string.drawInRect(rect(area.origin.x, y, area.size.width, height));
 }
 
+/// The height a text takes in a column.
+pub fn height_of(text: &NSAttributedString, width: f64) -> f64 {
+    let room = NSSize::new(width.max(1.0), 1.0e6);
+    let options = NSStringDrawingOptions::UsesLineFragmentOrigin;
+    text.boundingRectWithSize_options(room, options)
+        .size
+        .height
+        .ceil()
+}
+
 /// How a paragraph looks.
 #[derive(Clone, Copy, Debug)]
 pub struct Look {
@@ -146,24 +156,24 @@ pub fn symbol(name: &str, size: f64, color: &NSColor) -> Option<Retained<NSImage
 /// The sign of the line that asks: three prompts, one after the other.
 pub fn draw_chevrons(area: NSRect, colors: [&NSColor; 3]) {
     let unit = area.size.height / 18.0;
-    let at = |x: f64, y: f64| {
-        NSPoint::new(
-            area.origin.x + x * unit,
-            area.origin.y + area.size.height / 2.0 + y * unit,
-        )
-    };
+    let y = area.origin.y + area.size.height / 2.0;
     for (i, color) in colors.into_iter().enumerate() {
-        let x = 2.0 + 7.0 * i as f64;
-        let path = NSBezierPath::new();
-        path.moveToPoint(at(x, -6.0));
-        path.lineToPoint(at(x + 5.0, 0.0));
-        path.lineToPoint(at(x, 6.0));
-        path.setLineWidth(2.8 * unit);
-        path.setLineCapStyle(NSLineCapStyle::Round);
-        path.setLineJoinStyle(NSLineJoinStyle::Round);
-        color.setStroke();
-        path.stroke();
+        let x = area.origin.x + (2.0 + 7.0 * i as f64) * unit;
+        draw_chevron(NSPoint::new(x, y), unit, color);
     }
+}
+
+/// One of them. `at` is the middle of its left side.
+pub fn draw_chevron(at: NSPoint, unit: f64, color: &NSColor) {
+    let path = NSBezierPath::new();
+    path.moveToPoint(NSPoint::new(at.x, at.y - 6.0 * unit));
+    path.lineToPoint(NSPoint::new(at.x + 5.0 * unit, at.y));
+    path.lineToPoint(NSPoint::new(at.x, at.y + 6.0 * unit));
+    path.setLineWidth(2.8 * unit);
+    path.setLineCapStyle(NSLineCapStyle::Round);
+    path.setLineJoinStyle(NSLineJoinStyle::Round);
+    color.setStroke();
+    path.stroke();
 }
 
 /// Lets a view know where the mouse is.

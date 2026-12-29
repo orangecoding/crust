@@ -24,6 +24,7 @@ use crust::limits::Assistant;
 use crust::settings::Page;
 use crust::syntax::Kind;
 use crust::talk::{Notice, Phase};
+use crust::tour::{self, Stop};
 use crust::updates::Update;
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
@@ -38,6 +39,9 @@ const T: u16 = 17;
 const W: u16 = 13;
 const RETURN: u16 = 36;
 const ESCAPE: u16 = 53;
+const TAB: u16 = 48;
+const LEFT: u16 = 123;
+const RIGHT: u16 = 124;
 const H: u16 = 4;
 const C: u16 = 8;
 const K: u16 = 40;
@@ -138,6 +142,7 @@ const ZSHRC: &str = "unset HISTFILE\nPS1='%~ > '\nPATH=$ZDOTDIR:$PATH\n";
 const CLAUDE: &str = r#"#!/bin/sh
 case "$*" in
 */usage*)
+    if [ -e "$ZDOTDIR/signed-out" ]; then echo '{"type":"assistant"}'; exit; fi
     if [ -e "$ZDOTDIR/full" ]; then echo 'REPORT' | sed 's/42/100/'; else echo 'REPORT'; fi
     exit;;
 "--resume "*) echo "going on with $2"; exec cat;;
@@ -428,7 +433,11 @@ fn screen() -> String {
         .unwrap_or_default()
 }
 
-fn key(code: u16, chars: &str, mut flags: NSEventModifierFlags) {
+fn key(code: u16, chars: &str, flags: NSEventModifierFlags) {
+    send_key(code, chars, flags, false);
+}
+
+fn send_key(code: u16, chars: &str, mut flags: NSEventModifierFlags, is_repeat: bool) {
     // Arrows come with these from a real keyboard, and the menu makes a difference.
     if (123..=126).contains(&code) {
         flags |= NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad;
@@ -443,7 +452,7 @@ fn key(code: u16, chars: &str, mut flags: NSEventModifierFlags) {
     let (typed, chars) = (NSString::from_str(&typed), NSString::from_str(chars));
     let number = ns_app.keyWindow().map_or(0, |w| w.windowNumber());
     let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-        NSEventType::KeyDown, NSPoint::ZERO, flags, 0.0, number, None, &typed, &chars, false, code,
+        NSEventType::KeyDown, NSPoint::ZERO, flags, 0.0, number, None, &typed, &chars, is_repeat, code,
     );
     ns_app.sendEvent(&event.unwrap());
 }
@@ -547,6 +556,34 @@ fn click_cluster() {
         app().place_of_pods().is_some() && area().size.width > 0.0
     });
     main_do(|| click("CrustStatusBar", area().origin.x + 12.0, 13.0));
+}
+
+/// Where the tour is.
+fn stop() -> Option<Stop> {
+    app().tour().stop()
+}
+
+/// All that a card of the tour says, by the route VoiceOver takes.
+fn card() -> String {
+    let label = part("CrustTour").accessibilityLabel();
+    label.map(|l| l.to_string()).unwrap_or_default()
+}
+
+/// Clicks on a button of the card.
+fn click_on_card(act: tour::Act) {
+    let button = app().tour().buttons().into_iter().find(|b| b.1 == act);
+    let (area, _) = button.unwrap_or_else(|| panic!("no button for {act:?}: {}", card()));
+    let (at, size) = (area.origin, area.size);
+    click(
+        "CrustTour",
+        at.x + size.width / 2.0,
+        at.y + size.height / 2.0,
+    );
+}
+
+fn has_tour_focus() -> bool {
+    let first = main_window().firstResponder();
+    first.is_some_and(|f| f.class().name().to_str() == Ok("CrustTour"))
 }
 
 fn has_terminal_focus() -> bool {
@@ -697,7 +734,7 @@ define_class!(
     }
 );
 
-fn drop_files(paths: &[&str]) {
+fn drag_files(paths: &[&str]) -> Retained<Dragged> {
     let board = NSPasteboard::pasteboardWithUniqueName();
     board.clearContents();
     let url = |path: &&str| NSURL::fileURLWithPath(&NSString::from_str(path));
@@ -705,10 +742,17 @@ fn drop_files(paths: &[&str]) {
     let urls: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = urls.collect();
     board.writeObjects(&NSArray::from_retained_slice(&urls));
     let info = Dragged::alloc().set_ivars(board);
-    let info: Retained<Dragged> = unsafe { msg_send![super(info), init] };
+    unsafe { msg_send![super(info), init] }
+}
+
+fn offer_files(info: &Dragged) -> NSDragOperation {
+    unsafe { msg_send![&part("CrustTerminalView"), draggingEntered: info] }
+}
+
+fn drop_files(paths: &[&str]) {
+    let info = drag_files(paths);
+    assert_eq!(offer_files(&info), NSDragOperation::Copy);
     let view = part("CrustTerminalView");
-    let offer: NSDragOperation = unsafe { msg_send![&view, draggingEntered: &*info] };
-    assert_eq!(offer, NSDragOperation::Copy);
     let taken: bool = unsafe { msg_send![&view, performDragOperation: &*info] };
     assert!(taken);
 }
@@ -843,6 +887,16 @@ fn script(folder: &std::path::Path) {
         tabs() == (2, 3)
             && saved_tabs()[..] == ["/usr/share", &std::env::var("HOME").unwrap(), "/usr"]
     });
+    wait("new users get the tour", || {
+        stop() == Some(Stop::Welcome) && card().starts_with("Welcome to Crust")
+    });
+    pause(300);
+    main_do(|| save(&main_window().contentView().unwrap(), folder, "tour-first"));
+    press(ESCAPE, "\u{1b}");
+    wait("Escape ends it", || {
+        stop().is_none() && has_terminal_focus()
+    });
+    assert_eq!(main_do(tabs), (2, 3), "and nothing has changed");
     main_do(|| command(18, "1"));
     wait("the first is where it was", || {
         tabs().0 == 0 && main_window().title().to_string() == "/usr/share"
@@ -1922,6 +1976,34 @@ fn script(folder: &std::path::Path) {
         config().is_none() && is_ready()
     });
 
+    main_do(|| {
+        command(RETURN, "\r");
+        app().show_tour();
+    });
+    pause(1500);
+    press(ESCAPE, "\u{1b}");
+    wait(
+        "a config that came during the tour is there after it",
+        || {
+            let text = config().and_then(|c| c.text);
+            stop().is_none() && text.is_some_and(|t| t.unwrap().starts_with("apiVersion"))
+        },
+    );
+    press(ESCAPE, "\u{1b}");
+    wait("and the keyboard, too", || {
+        stop().is_none() && config().is_none() && is_ready()
+    });
+    main_do(|| {
+        main_window().makeFirstResponder(Some(&part("CrustTerminalView")));
+        app().show_tour();
+    });
+    press(ESCAPE, "\u{1b}");
+    wait("unless it was in the terminal", || {
+        stop().is_none() && is_open() && has_terminal_focus()
+    });
+    main_do(|| click("CrustPodView", width / 2.0, 24.0));
+    wait("a click brings it back", is_ready);
+
     std::fs::write(place("recovered"), "").unwrap();
     wait("the list keeps up", || {
         pod_note().ends_with("8 pods, 1 is not ready")
@@ -2097,6 +2179,234 @@ fn script(folder: &std::path::Path) {
     click_cluster();
     main_do(|| {
         main_window().setContentSize(NSSize::new(960.0, 600.0));
+    });
+
+    println!("tour");
+    let show_tour = || {
+        let menu = NSApplication::sharedApplication(mtm()).mainMenu().unwrap();
+        let menu = menu.itemAtIndex(0).unwrap().submenu().unwrap();
+        menu.performActionForItemAtIndex(menu.indexOfItemWithTitle(ns_string!("Show Tour")));
+    };
+    let picture = |name: &str| {
+        pause(500);
+        main_do(|| save(&main_window().contentView().unwrap(), folder, name));
+    };
+    let size = || main_window().contentView().unwrap().bounds().size;
+    let ask_field = || {
+        let line = all_views(&ask_line());
+        let mut fields = line
+            .into_iter()
+            .filter_map(|v| v.downcast::<NSTextField>().ok());
+        let field = fields.find(|f| f.isEditable() && !f.isHidden());
+        field.map(|f| f.stringValue().to_string())
+    };
+    run_line("cd; clear");
+    wait("an empty screen", || screen().trim() == "~ >");
+    main_do(|| {
+        app().change(|s| s.status_bar = false);
+        app().pods().close();
+        let mut frame = main_window().frame();
+        frame.size = NSSize::new(480.0, 330.0);
+        main_window().setFrame_display(frame, true);
+    });
+    let (small, before, count) = main_do(|| (size(), asked(), tabs().1));
+    let text = main_do(screen);
+    press_command(K, "k");
+    main_do(|| {
+        type_question("my own question");
+        // A dead key that still waits for its letter.
+        let editor = main_window().firstResponder().unwrap();
+        let editor = editor.downcast::<NSTextView>().unwrap();
+        let (one, none) = (NSRange::new(1, 0), NSRange::new(NSNotFound as usize, 0));
+        let accent = ns_string!("´");
+        unsafe { editor.setMarkedText_selectedRange_replacementRange(accent, one, none) };
+    });
+    main_do(show_tour);
+    wait(
+        "the menu shows it again, in a window with enough room",
+        || stop() == Some(Stop::Welcome) && size().width >= 760.0 && size().height >= 520.0,
+    );
+    assert!(main_do(has_tour_focus) && main_do(|| ask_line().isHidden()));
+    picture("tour-0");
+    press(LEFT, "\u{f702}");
+    assert_eq!(
+        main_do(stop),
+        Some(Stop::Welcome),
+        "there is nothing before"
+    );
+    press(RETURN, "\r");
+    wait("asking comes first, with an example", || {
+        stop() == Some(Stop::Ask)
+            && phase().is_some()
+            && !ask_line().isHidden()
+            && card().contains("⌘K")
+            && part("CrustStatusBar").isHidden()
+    });
+    picture("tour-1");
+    press_command(K, "k");
+    press_command(T, "t");
+    press_command(W, "w");
+    main_do(|| send_key(RETURN, "\r", NSEventModifierFlags::empty(), true));
+    let files = || offer_files(&drag_files(&["/usr"]));
+    assert_eq!(main_do(files), NSDragOperation::None);
+    pause(200);
+    assert_eq!(main_do(stop), Some(Stop::Ask), "the keys do nothing here");
+    assert_eq!(main_do(tabs).1, count);
+    press_command(43, ",");
+    wait("the settings open at the page of the stop", || {
+        settings().is_some_and(|w| w.isKeyWindow() && w.title().to_string() == "AI")
+    });
+    picture("tour-aside");
+    press_command(W, "w");
+    wait("closing them leads back to the tour", || {
+        !settings().is_some_and(|w| w.isVisible())
+            && main_window().isKeyWindow()
+            && stop() == Some(Stop::Ask)
+            && has_tour_focus()
+    });
+    press(RIGHT, "\u{f703}");
+    wait("then the home, also with one", || {
+        stop() == Some(Stop::Home)
+            && phase().is_none()
+            && ask_line().isHidden()
+            && !turns().is_empty()
+            && !home_line().isHidden()
+    });
+    picture("tour-2");
+    main_do(|| {
+        let is_ready = matches!(app().home_state(), State::Good);
+        assert_ne!(is_ready, card().contains("Once this is set up"));
+    });
+    press_command(H, "h");
+    pause(300);
+    let is_hidden = || NSApplication::sharedApplication(mtm()).isHidden();
+    assert!(!main_do(is_hidden), "Command-H does not hide Crust here");
+    press(RETURN, "\r");
+    wait("then the pods with the status bar", || {
+        stop() == Some(Stop::Pods)
+            && turns().is_empty()
+            && pod_note().starts_with("shop: on eu-prod")
+            && !part("CrustStatusBar").isHidden()
+    });
+    picture("tour-3");
+    press(RETURN, "\r");
+    wait("then the branch", || {
+        stop() == Some(Stop::Git)
+            && pod_view().isHidden()
+            && app().status_bar().git_area().size.width > 0.0
+    });
+    picture("tour-4");
+    press(LEFT, "\u{f702}");
+    wait("there is a way back", || {
+        stop() == Some(Stop::Pods) && !pod_view().isHidden()
+    });
+    press(RETURN, "\r");
+    press(RETURN, "\r");
+    wait("the hotkey comes last", || stop() == Some(Stop::Last));
+    picture("tour-5");
+    press(TAB, "\t");
+    picture("tour-6");
+    press(ESCAPE, "\u{1b}");
+    pause(100);
+    assert_eq!(main_do(stop), Some(Stop::Last), "only recording has ended");
+    press(TAB, "\t");
+    // The menu has this one, but recording comes first.
+    main_do(|| {
+        let both = NSEventModifierFlags::Command | NSEventModifierFlags::Shift;
+        key(K, "K", both);
+    });
+    wait("a hotkey can be chosen here", || {
+        let label = app().settings().hotkey.as_ref().map(|k| k.label.clone());
+        label.as_deref() == Some("⇧⌘K") && card().contains("⇧⌘K brings up Crust")
+    });
+    main_do(|| app().set_hotkey(None));
+    picture("tour-7");
+    press(TAB, "\t");
+    main_do(|| app().open_settings(None));
+    wait("the settings are in front", || {
+        settings().is_some_and(|w| w.isKeyWindow())
+    });
+    press_command(W, "w");
+    wait("and gone", || main_window().isKeyWindow());
+    // Somebody moves the window a little.
+    main_do(|| {
+        let at = main_window().frame().origin;
+        main_window().setFrameOrigin(NSPoint::new(at.x + 1.0, at.y));
+    });
+    // This ends the tour, because recording is over since the window has lost the keyboard.
+    press(ESCAPE, "\u{1b}");
+    wait("everything is as it was", move || {
+        stop().is_none()
+            && size() == small
+            && home_line().isHidden()
+            && pod_view().isHidden()
+            && phase() == Some(Phase::Asking)
+            && ask_field().as_deref() == Some("my own question´")
+    });
+    assert!(main_do(has_field), "with the keyboard where it was");
+    assert!(main_do(|| part("CrustStatusBar").isHidden()));
+    assert_eq!(main_do(asked), before, "nobody was asked anything");
+    // In a larger window, some of what was above came back.
+    assert!(
+        main_do(screen).ends_with(&text),
+        "nothing came into the terminal"
+    );
+
+    press(RETURN, "\r");
+    main_do(show_tour);
+    main_do(|| click_on_card(tour::Act::Next));
+    main_do(|| click_on_card(tour::Act::Go(Stop::Git)));
+    wait("a click on a chevron goes there", || {
+        stop() == Some(Stop::Git) && phase().is_none()
+    });
+    let since = before.clone();
+    wait("the question is on its way", move || asked() != since);
+    pause(3000);
+    assert!(
+        main_do(has_tour_focus),
+        "its answer does not take the keyboard"
+    );
+    main_do(|| click_on_card(tour::Act::End));
+    wait("it is there after the tour", || {
+        stop().is_none() && phase() == Some(Phase::Answered)
+    });
+    main_do(|| app().ask_line().close());
+
+    let signed_out = PathBuf::from(std::env::var("ZDOTDIR").unwrap()).join("signed-out");
+    std::fs::write(&signed_out, "").unwrap();
+    main_do(|| app().set_assistant(Some(Assistant::Codex)));
+    main_do(|| app().set_assistant(Some(Assistant::Claude)));
+    main_do(show_tour);
+    press(RETURN, "\r");
+    wait("the card offers to sign in", || {
+        let buttons = app().tour().buttons();
+        buttons.iter().any(|b| b.1 == tour::Act::SignIn)
+    });
+    picture("tour-8");
+    main_do(|| click_on_card(tour::Act::SignIn));
+    wait("which has a tab of its own", move || {
+        stop().is_none() && tabs().1 == count + 1 && has_terminal_focus()
+    });
+    // Back from the browser, in another tab. It would find out by itself as well, but later.
+    main_do(|| app().select_tab(0));
+    std::fs::remove_file(&signed_out).unwrap();
+    main_do(press_hotkey);
+    wait("hidden for the browser", || !main_window().isVisible());
+    main_do(press_hotkey);
+    wait("and then it goes on where it was", || {
+        stop() == Some(Stop::Ask) && card().contains("Claude Code: connected")
+    });
+    press(ESCAPE, "\u{1b}");
+    main_do(|| {
+        app().change(|s| s.confirm_close = false);
+        app().select_tab(count);
+    });
+    press_command(W, "w");
+    wait("closed", move || tabs().1 == count);
+    main_do(|| app().change(|s| s.confirm_close = true));
+    main_do(|| {
+        app().set_hotkey(None);
+        app().change(|s| s.status_bar = true);
     });
 
     println!("a new version");

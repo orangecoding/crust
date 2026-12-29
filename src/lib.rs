@@ -46,6 +46,8 @@ pub mod syntax;
 pub mod tabbar;
 pub mod talk;
 pub mod theme;
+pub mod tour;
+pub mod tourview;
 pub mod ui;
 pub mod updates;
 pub mod vault;

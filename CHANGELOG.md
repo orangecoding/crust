@@ -2,6 +2,16 @@
 
 What is new in Crust, latest version first. The downloads are on the [releases page](https://github.com/orangecoding/crust/releases).
 
+## 2.3.0 (2026-12-29)
+
+### New
+
+- A short tour at the very first start. It shows the questions to the AI, Home Assistant, the pods and the git branch, each at its place in the window, and how to set them up. It uses examples, so nothing is sent and nothing runs. At the end you can pick a hotkey. Esc ends it, and "Show Tour" in the menu "Crust" brings it back.
+
+### Changed
+
+- A new installation begins with an opacity of 80 % and a blur of 45, which is easier to read over a busy desktop. If Crust finds a profile of iTerm2 or Terminal.app, it still takes over the transparency from there. Your own settings stay as they are.
+
 ## 2.2.0 (2026-12-29)
 
 ### New

@@ -131,6 +131,8 @@ pub struct Session {
     suggested: RefCell<String>,
     /// The line at the prompt when the user pressed Return last. What is below it is the output.
     entered: RefCell<String>,
+    /// What the user has typed at the prompt of the shell.
+    typed: Cell<Typed>,
     /// Ports on which the programs in this tab wait for connections.
     pub ports: RefCell<Vec<u16>>,
     pub activity: RefCell<Activity>,
@@ -148,10 +150,7 @@ impl Session {
         color_code: bool,
         notify: impl Fn(u64, News) + Send + Sync + 'static,
     ) -> io::Result<Session> {
-        let shell = shell.unwrap_or_else(|| {
-            let path = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-            tty::Shell::new(path, vec!["-l".into()])
-        });
+        let shell = shell.unwrap_or_else(|| tty::Shell::new(login_shell(), vec!["-l".into()]));
         let env = [
             ("TERM", "xterm-256color".to_string()),
             ("COLORTERM", "truecolor".into()),
@@ -207,6 +206,7 @@ impl Session {
             asked: Cell::default(),
             suggested: RefCell::default(),
             entered: RefCell::default(),
+            typed: Cell::default(),
             ports: RefCell::default(),
             activity: RefCell::default(),
             keyboard_requests,
@@ -233,6 +233,18 @@ impl Session {
             let mut term = self.term.lock();
             term.selection = None;
             term.scroll_display(Scroll::Bottom);
+        }
+        // Control-L leaves the line as it is.
+        if self.is_shell_alone() && bytes != b"\x0c" {
+            // Control-C has a longer name in the newer keyboard protocol.
+            let is_dropped = bytes.ends_with(b"\x03") || bytes.ends_with(b"\x1b[99;5u");
+            self.typed.set(if is_dropped {
+                Typed::Nothing
+            } else if bytes.ends_with(b"\r") {
+                Typed::Line
+            } else {
+                Typed::Something
+            });
         }
         self.write(bytes);
     }
@@ -404,6 +416,36 @@ impl Session {
         self.is_elsewhere() || self.running().is_none() && self.reads_keys()
     }
 
+    /// Whether no program runs, not even one that keeps its name secret or another shell.
+    fn is_shell_alone(&self) -> bool {
+        self.foreground() == Some(self.shell)
+    }
+
+    /// Runs a command at the prompt. Returns false if that is not possible, because a program is
+    /// running or somebody has begun to type.
+    pub fn run(&self, command: &str) -> bool {
+        let is_free = self.is_shell_alone() && self.reads_keys();
+        if !is_free || self.typed.get() == Typed::Something || self.connection.borrow().is_waiting()
+        {
+            return false;
+        }
+        // Control-U takes away what was typed while the last command was still running. If the
+        // shell may be waiting for the rest of a line, only Control-C helps. It costs a prompt.
+        let clear = match self.typed.get() {
+            Typed::Line => '\x03',
+            _ => '\x15',
+        };
+        // What will be there once the shell has shown it, just as if somebody had typed it.
+        let column = self.term.lock().grid().cursor.point.column.0;
+        let line = format!("{:<column$}{command}", self.cursor_line());
+        let mut connection = self.connection.borrow_mut();
+        connection.user_entered(|| line.clone(), Instant::now());
+        drop(connection);
+        self.entered.replace(line);
+        self.type_bytes(format!("{clear}{command}\r").into_bytes());
+        true
+    }
+
     /// Puts a command at the prompt, for the user to look at and to run. It takes the place of one
     /// that came the same way and is still there.
     pub fn suggest(&self, command: String) {
@@ -433,6 +475,10 @@ impl Session {
         let at_prompt = || self.running().is_none() && self.reads_keys();
         let overdue = self.connection.borrow().is_overdue(Instant::now());
         self.learn_kubeconfig();
+        // A program only starts once the line is complete.
+        if self.typed.get() == Typed::Line && !self.is_shell_alone() {
+            self.typed.set(Typed::Nothing);
+        }
         if let Some(command) = self.connected() {
             self.connection.borrow_mut().is_open(command);
         } else if over || overdue && at_prompt() {
@@ -445,6 +491,10 @@ impl Session {
             if let Some(prepared) = prepared {
                 let end = if prepared.run { "\r" } else { "" };
                 self.suggested.replace(prepared.command.clone());
+                self.typed.set(match prepared.run {
+                    true => Typed::Line,
+                    false => Typed::Something,
+                });
                 self.write(format!("{}{end}", prepared.command).into_bytes());
             }
         }
@@ -869,6 +919,21 @@ fn process_directory(pid: i32) -> Option<PathBuf> {
     }
 }
 
+/// What stands at the prompt, as far as that can be told from the keys.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Typed {
+    #[default]
+    Nothing,
+    Something,
+    /// With Return at its end. The shell may still want the rest, such as after a backslash.
+    Line,
+}
+
+/// The one every tab starts.
+pub fn login_shell() -> String {
+    std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
+}
+
 /// Apps started from the Finder have no LANG, and without it umlauts turn into question marks.
 pub fn system_language() -> String {
     let locale = NSLocale::currentLocale();
@@ -1052,6 +1117,95 @@ mod tests {
             process_directory(s.shell).is_none()
         });
         assert_eq!(s.shell_directory(), Some("/usr".into()));
+    }
+
+    #[test]
+    fn runs_a_command_only_at_an_empty_prompt() {
+        let (s, _rx) = sh("PS1='> ' ENV= exec sh -i");
+        wait("the prompt", || {
+            screen(&s).trim_end().ends_with('>') && s.takes_commands()
+        });
+        assert!(s.run("echo one$((1+0))"));
+        wait("it runs", || {
+            screen(&s).contains("one1") && s.takes_commands()
+        });
+        // Whatever this was meant to be, nothing goes behind it.
+        s.type_bytes("echo never ".into());
+        assert!(!s.run("echo two"));
+        s.type_bytes("\x03".into());
+        wait("a new prompt", || {
+            screen(&s).matches('>').count() >= 3 && s.takes_commands()
+        });
+        assert!(s.run("cat"));
+        wait("cat", || s.running().as_deref() == Some("cat"));
+        assert!(!s.run("echo three"), "that would go to cat");
+        s.type_bytes("for cat".into());
+        s.type_bytes("\x03".into());
+        wait("over", || s.running().is_none() && s.takes_commands());
+        assert!(s.run("echo four$((4+0))"), "what cat got does not count");
+        wait("it runs as well", || screen(&s).contains("four4"));
+        let screen = screen(&s);
+        assert!(
+            !screen.contains("two") && !screen.contains("three"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn runs_nothing_as_a_part_of_an_unfinished_line() {
+        for shell in ["PS1='> ' ENV= exec sh -i", "PS1='> ' exec zsh -f"] {
+            let (s, _rx) = sh(shell);
+            let ready = || s.cursor_line().ends_with('>') && s.takes_commands();
+            wait("the prompt", ready);
+            for (i, unfinished) in ["echo never \\\r", "for i in never; do\r"]
+                .iter()
+                .enumerate()
+            {
+                s.type_bytes((*unfinished).into());
+                std::thread::sleep(Duration::from_millis(200));
+                wait("the shell wants more", ready);
+                assert!(s.run(&format!("echo one$(({i}+0))")));
+                let line = format!("one{i}");
+                wait("only this one runs", || {
+                    screen(&s).lines().any(|l| l == line) && ready()
+                });
+            }
+            s.type_bytes("cat\r".into());
+            wait("cat", || s.running().as_deref() == Some("cat"));
+            s.watch_connection(false);
+            s.type_bytes("\x03".into());
+            wait("over", ready);
+            let prompts = screen(&s).matches('>').count();
+            assert!(s.run("echo two$((2+0))"));
+            wait("it runs", || screen(&s).contains("two2") && ready());
+            let screen = screen(&s);
+            assert_eq!(
+                screen.matches('>').count(),
+                prompts + 1,
+                "no prompt in vain: {screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn runs_nothing_in_a_program_of_root() {
+        let (s, _rx) = sh("PS1='> ' ENV= exec sh -i");
+        wait("the prompt", || {
+            s.cursor_line() == ">" && s.takes_commands()
+        });
+        // It keeps its name secret, and it gets every key at once, like a shell.
+        s.type_bytes("top\r".into());
+        wait("top", || s.foreground() != Some(s.shell));
+        assert_eq!(s.running(), None, "a secret");
+        wait("it takes keys", || s.takes_commands());
+        assert!(!s.run("echo never"));
+        s.type_bytes("q".into());
+        wait("over", || {
+            s.foreground() == Some(s.shell) && s.cursor_line().ends_with('>')
+        });
+        s.type_bytes("PS1='$ ' sh -i\r".into());
+        wait("another shell", || s.cursor_line() == "$");
+        assert!(!s.run("echo never"), "nobody knows its cluster");
     }
 
     #[test]

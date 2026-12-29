@@ -2,6 +2,15 @@
 
 What is new in Crust, latest version first. The downloads are on the [releases page](https://github.com/orangecoding/crust/releases).
 
+## 2.2.0 (2026-12-29)
+
+### New
+
+- A click on the Kubernetes context in the status bar lists the pods in that namespace: status, ready containers, restarts and age, broken ones first. Type to filter. "Show logs" follows the logs in the terminal, "Show config" shows the YAML of the pod in the same place. If the tab is busy, the logs go to a new one.
+- For this list Crust calls your `kubectl` or `oc` itself, only to read and only while the list is open. Before, it never did. If the cluster does not answer or you are not signed in, the list says so, with the words of `kubectl`.
+
+![The pods of the namespace payments below the terminal, the broken ones first, with the buttons Show config and Show logs on the chosen one](https://raw.githubusercontent.com/orangecoding/crust/v2.2.0/doc/readme/pods.png)
+
 ## 2.1.0 (2026-12-29)
 
 ### New

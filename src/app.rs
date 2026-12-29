@@ -29,6 +29,8 @@ use crate::login;
 use crate::metrics::Sampler;
 use crate::news::NewsWindow;
 use crate::notices;
+use crate::pods;
+use crate::podview::PodView;
 use crate::ports;
 use crate::profile;
 use crate::renderer;
@@ -83,8 +85,10 @@ pub struct App {
     frame: Retained<NSView>,
     status_bar: Retained<StatusBar>,
     ask_line: Retained<AskLine>,
-    /// In the same place. Only one of the two is open.
+    /// In the same place. Only one of them is open.
     home_line: Retained<HomeLine>,
+    /// The pods of the cluster in the status bar, also there.
+    pods: Retained<PodView>,
     /// The token for Home Assistant.
     vault: Vault,
     /// How the connection to it is, and how many times that was tried.
@@ -248,6 +252,7 @@ impl App {
             frame: NSView::new(mtm),
             ask_line: AskLine::new(mtm),
             home_line: HomeLine::new(mtm),
+            pods: PodView::new(mtm),
             // Every program that contains this has its own, also the test.
             vault: Vault::new(&format!(
                 "{} Home Assistant",
@@ -312,6 +317,7 @@ impl App {
             &app.status_bar,
             &app.ask_line,
             &app.home_line,
+            &app.pods,
         ] {
             root.addSubview(part);
         }
@@ -373,18 +379,21 @@ impl App {
         for part in [&*self.view as &NSView, &self.frame] {
             part.setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewHeightSizable);
         }
-        for line in [&*self.ask_line as &NSView, &self.home_line] {
+        let lines = [&*self.ask_line as &NSView, &self.home_line, &self.pods];
+        for line in lines {
             line.setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewMaxYMargin);
         }
         self.status_bar.setHidden(!settings.status_bar);
         drop(settings);
-        // The terminal keeps the larger part. One of the lines is closed and needs nothing.
+        // The terminal keeps the larger part. Those that are closed need nothing.
         let most = ((h - top - bottom) * 0.6).floor();
-        let ask = self.ask_line.arrange(w, most) + self.home_line.arrange(w, most);
+        let ask = self.ask_line.arrange(w, most)
+            + self.home_line.arrange(w, most)
+            + self.pods.arrange(w, most);
         self.tab_bar.setFrame(rect(0.0, h - top, w, top));
         self.status_bar
             .setFrame(rect(0.0, 0.0, w, statusbar::HEIGHT));
-        for line in [&*self.ask_line as &NSView, &self.home_line] {
+        for line in lines {
             line.setFrame(rect(0.0, bottom, w, ask));
         }
         // The terminal does not get smaller. Programs would have to draw everything again with
@@ -418,6 +427,22 @@ impl App {
 
     pub fn home_line(&self) -> &HomeLine {
         &self.home_line
+    }
+
+    pub fn pods(&self) -> &PodView {
+        &self.pods
+    }
+
+    pub fn status_bar(&self) -> &StatusBar {
+        &self.status_bar
+    }
+
+    /// Makes room for something else in their place.
+    pub fn close_lines(&self) {
+        if self.ask_line.phase().is_some() {
+            self.ask_line.close();
+        }
+        self.home_line.close();
     }
 
     pub fn vault(&self) -> &Vault {
@@ -981,6 +1006,19 @@ impl App {
         Some(tab)
     }
 
+    /// Runs a command here, or in a new tab if this one is busy. That one may have to be told more.
+    pub fn run(&self, here: &str, elsewhere: &str) {
+        let Some(session) = self.active() else {
+            return;
+        };
+        if session.run(here) {
+            self.typing.set(false);
+            self.view.request_frame();
+        } else if let Some(tab) = self.add_tab(session.shell_directory()) {
+            tab.connection.borrow_mut().open(elsewhere.into());
+        }
+    }
+
     /// Opens a tab and runs something in it.
     pub fn open_with(&self, directory: PathBuf, command: String) {
         if let Some(tab) = self.add_tab(Some(directory)) {
@@ -1131,7 +1169,10 @@ impl App {
         let before = self.active();
         self.active.set(i);
         let now = self.active();
-        if before.as_ref().map(|s| s.id) != now.as_ref().map(|s| s.id) {
+        let is_same = before.as_ref().map(|s| s.id) == now.as_ref().map(|s| s.id);
+        if !is_same {
+            // Another tab can be about another cluster.
+            self.pods.close();
             if let Some(s) = before {
                 s.focus_changed(false);
             }
@@ -1142,7 +1183,9 @@ impl App {
         if self.ns_app().isActive() && self.is_shown() {
             self.seen();
         }
-        self.window.makeFirstResponder(Some(&self.view));
+        if !self.pods.has_focus() {
+            self.window.makeFirstResponder(Some(&self.view));
+        }
         self.ask_line.update();
         self.ask_line.selected();
         self.home_line.update();
@@ -1183,6 +1226,9 @@ impl App {
             return;
         };
         self.home_line.leave();
+        if i == self.active.get() {
+            self.pods.close();
+        }
         let removed = self.tabs.borrow_mut().remove(i);
         self.ask_line.forget(id);
         self.home_line.forget(id);
@@ -1482,6 +1528,26 @@ impl App {
         let session = self.active().filter(|_| self.settings.borrow().status_bar);
         let context = session.and_then(|s| self.kube_context(&s));
         self.status_bar.set_kube(context);
+        if self.pods.is_open() {
+            self.pods.follow(self.place_of_pods());
+        }
+    }
+
+    /// Where the pods of the cluster in the status bar are.
+    pub fn place_of_pods(&self) -> Option<pods::Place> {
+        let session = self
+            .active()
+            .filter(|_| self.settings.borrow().status_bar)?;
+        let context = self.kube_context(&session)?;
+        let namespace = context.namespace.clone().filter(|n| !n.is_empty());
+        Some(pods::Place {
+            cluster: context.short_name(),
+            namespace: namespace.unwrap_or("default".into()),
+            is_production: context.is_production(),
+            context: context.name,
+            kubeconfig: session.kubeconfig().unwrap_or_default(),
+            directory: session.shell_directory().unwrap_or_default(),
+        })
     }
 
     /// Keeps the branch in the status bar up to date, as long as somebody can see it.
@@ -1976,6 +2042,7 @@ define_class!(
             }
             app.window.makeKeyWindow();
             app.home_line.close();
+            app.pods.close();
             app.ask_line.toggle();
         }
 
@@ -1989,6 +2056,7 @@ define_class!(
             if app.ask_line.phase().is_some() {
                 app.ask_line.close();
             }
+            app.pods.close();
             app.home_line.toggle();
         }
 

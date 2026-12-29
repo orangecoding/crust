@@ -60,7 +60,7 @@ fn main() {
     };
     let zsh = std::env::temp_dir().join(format!("crust-ui-{}", std::process::id()));
     std::fs::create_dir_all(&zsh).unwrap();
-    std::fs::write(zsh.join(".zshrc"), "unset HISTFILE\nPS1='%~ > '\n").unwrap();
+    std::fs::write(zsh.join(".zshrc"), ZSHRC).unwrap();
     // Stands in for Claude Code, so that the real one is left alone.
     let claude = zsh.join("claude");
     let report = r#"{"type":"assistant","usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":42,"resets_at":"2099-01-01T00:00:00Z"},{"kind":"weekly_all","percent":93,"resets_at":null}]}}}"#;
@@ -131,6 +131,9 @@ fn main() {
     crust::app::run();
 }
 
+/// The shells in the tabs, and the one the app asks where kubectl is, find the one from here.
+const ZSHRC: &str = "unset HISTFILE\nPS1='%~ > '\nPATH=$ZDOTDIR:$PATH\n";
+
 /// Tells its limits, answers questions, goes on with a conversation, and notes what it was asked.
 const CLAUDE: &str = r#"#!/bin/sh
 case "$*" in
@@ -184,6 +187,10 @@ fn pretend_to_be_ssh(server: &str) {
 /// The same for kubectl. It needs a moment for everything, like the real one.
 fn pretend_to_be_kubectl(arguments: Vec<String>) {
     pause(700);
+    let has = |argument: &str| arguments.iter().any(|a| a == argument);
+    if arguments.iter().any(|a| a.starts_with("--namespace=")) {
+        return answer_the_list(has);
+    }
     match arguments[0].as_str() {
         "get" => {
             println!("NAME          READY   STATUS             RESTARTS      AGE");
@@ -197,6 +204,10 @@ fn pretend_to_be_kubectl(arguments: Vec<String>) {
             println!("18:59:07 web 2.14.0 is starting");
             println!("18:59:07 config: PAYMENT_URL is not set");
             println!("18:59:07 exit 1");
+            for second in (10..60).filter(|_| has("-f")) {
+                pause(300);
+                println!("18:59:{second} GET /health 200");
+            }
         }
         "port-forward" => {
             let (port, _) = arguments[2].split_once(':').unwrap();
@@ -208,6 +219,86 @@ fn pretend_to_be_kubectl(arguments: Vec<String>) {
         _ => {}
     }
 }
+
+/// What the list above the status bar asks.
+fn answer_the_list(has: impl Fn(&str) -> bool) {
+    let folder = PathBuf::from(std::env::var("ZDOTDIR").unwrap());
+    let kubeconfig = std::env::var("KUBECONFIG").unwrap_or_default();
+    let is_right = has("--context=eu-prod")
+        && has("--namespace=payments")
+        && kubeconfig == folder.join("eu-prod").to_string_lossy();
+    if !is_right {
+        eprintln!("error: this is the wrong cluster, {kubeconfig}");
+        std::process::exit(1);
+    } else if let Ok(complaint) = std::fs::read_to_string(folder.join("complaint")) {
+        eprintln!("{complaint}");
+        std::process::exit(1);
+    } else if has("--output=yaml") {
+        println!("{CONFIG}");
+    } else if folder.join("recovered").exists() {
+        println!(
+            "{}",
+            PODS.replace(
+                "0/1     CrashLoopBackOff   12 (2m ago)",
+                "1/1     Running            13 (9s ago)"
+            )
+        );
+    } else {
+        println!("{PODS}");
+    }
+}
+
+const PODS: &str = "\
+NAME                        READY   STATUS             RESTARTS       AGE
+backup-28371920-zk2vx       0/1     Completed          0              9h
+backup-28373360-m7dcw       0/1     Completed          0              9h
+backup-28374800-b8h6n       0/1     Completed          0              9h
+checkout-5f6c8b7d9-t4wlj    2/2     Running            1 (3d ago)     9d
+mailer-84d5f7c6b-zk2vx      1/1     Running            0              9d
+redis-0                     1/1     Running            0              41d
+search-6f7d5c9b4-n8q2s      1/1     Running            0              2d
+web-7d9f8c6b5-b8h6n         1/1     Running            0              1h
+web-7d9f8c6b5-m7dcw         1/1     Running            0              1h
+web-7d9f8c6b5-x2k4p         0/1     CrashLoopBackOff   12 (2m ago)    1h
+worker-6c7b9d4f88-q9zrt     0/1     Pending            0              4m";
+
+const CONFIG: &str = "\
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: web
+  name: web-7d9f8c6b5-x2k4p
+  namespace: payments
+spec:
+  containers:
+  - env:
+    - name: LOG_LEVEL
+      value: info
+    - name: DB_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          key: password
+          name: shop-db
+    image: registry.example.com/shop/web:2.14.0
+    imagePullPolicy: IfNotPresent
+    name: web
+    ports:
+    - containerPort: 8080
+      protocol: TCP
+    resources:
+      limits:
+        cpu: 500m
+        memory: 256Mi
+    startupProbe:
+      httpGet:
+        path: /health
+        port: 8080
+  dnsPolicy: ClusterFirst
+  nodeName: node-3
+  restartPolicy: Always
+status:
+  phase: Running";
 
 fn main_do<R: Send>(f: impl Send + FnOnce() -> R) -> R {
     let mut out = None;
@@ -420,6 +511,64 @@ fn turns() -> Vec<(String, String)> {
             .collect()
     });
     all.unwrap_or_default()
+}
+
+/// The list of pods, its title with what stands behind it, the names in it, and the chosen one.
+fn pod_view() -> Retained<NSView> {
+    part("CrustPodView")
+}
+
+fn pod_note() -> String {
+    let note = app()
+        .pods()
+        .list(|list| format!("{}: {}", list.title(), list.note()));
+    note.unwrap_or_default()
+}
+
+fn pod_names() -> Vec<String> {
+    let names = app().pods().list(|list| {
+        let found = list.found();
+        found.iter().map(|p| p.name.clone()).collect()
+    });
+    names.unwrap_or_default()
+}
+
+fn chosen_pod() -> String {
+    let chosen = app()
+        .pods()
+        .list(|list| list.chosen().map(|p| p.name.clone()));
+    chosen.flatten().unwrap_or_default()
+}
+
+/// Back in a tab, it takes a moment until its cluster is in the status bar again.
+fn click_cluster() {
+    let area = || app().status_bar().kube_area();
+    wait("the cluster is there to click on", move || {
+        app().place_of_pods().is_some() && area().size.width > 0.0
+    });
+    main_do(|| click("CrustStatusBar", area().origin.x + 12.0, 13.0));
+}
+
+fn has_terminal_focus() -> bool {
+    let first = main_window().firstResponder();
+    first.is_some_and(|f| f.class().name().to_str() == Ok("CrustTerminalView"))
+}
+
+/// Moves the mouse to a place in the rows, or clicks there.
+fn at_row(kind: NSEventType, x: f64, row: usize, clicks: isize) {
+    let (window, view) = (main_window(), part("CrustPodRows"));
+    let place = NSPoint::new(x, (row as f64 + 0.5) * 27.0);
+    let at = view.convertPoint_toView(place, None);
+    let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        kind, at, NSEventModifierFlags::empty(), 0.0, window.windowNumber(), None, 0, clicks, 1.0,
+    );
+    let event = &*event.unwrap();
+    unsafe {
+        match kind {
+            NSEventType::MouseMoved => msg_send![&view, mouseMoved: event],
+            _ => msg_send![&view, mouseDown: event],
+        }
+    }
 }
 
 /// Types into the field that has the keyboard.
@@ -1678,6 +1827,276 @@ fn script(folder: &std::path::Path) {
     });
     wait("the program is done", || {
         app().active().unwrap().running().is_none()
+    });
+
+    println!("pods");
+    let picture = |name: &str| {
+        pause(200);
+        main_do(|| save(&main_window().contentView().unwrap(), folder, name));
+    };
+    let place = |name: &str| PathBuf::from(std::env::var("ZDOTDIR").unwrap()).join(name);
+    let copied = || {
+        let board = NSPasteboard::generalPasteboard();
+        let text = board.stringForType(unsafe { NSPasteboardTypeString });
+        text.map(|t| t.to_string()).unwrap_or_default()
+    };
+    let is_open = || app().pods().is_open();
+    let is_ready = || !pod_names().is_empty() && has_field();
+    let count = main_do(tabs).1;
+    run_line("clear; export KUBECONFIG=$ZDOTDIR/eu-prod");
+    pause(300);
+    run_line("clear; kubectl version");
+    wait("the cluster is in the status bar", || {
+        let place = app().place_of_pods();
+        place.is_some_and(|p| p.context == "eu-prod")
+            && app().status_bar().kube_area().size.width > 0.0
+    });
+    let at_prompt = || app().active().is_some_and(|s| s.takes_commands());
+    wait("a prompt", at_prompt);
+    run_line("clear");
+    pause(300);
+    main_do(|| app().status_bar().display());
+    let rows = main_do(|| app().view().grid_size().rows);
+    click_cluster();
+    assert_eq!(
+        main_do(pod_note),
+        "payments: on eu-prod · asking the cluster…"
+    );
+    picture("pods-1");
+    wait("a click on the cluster lists its pods", is_ready);
+    assert_eq!(
+        main_do(pod_note),
+        "payments: on eu-prod · 8 pods, 2 are not ready"
+    );
+    assert!(main_do(chosen_pod).starts_with("web-") && main_do(chosen_pod).ends_with("x2k4p"));
+    assert_eq!(main_do(|| app().view().grid_size().rows), rows);
+    picture("pods-2");
+    press(DOWN, "\u{f701}");
+    press(DOWN, "\u{f701}");
+    assert_eq!(main_do(chosen_pod), "checkout-5f6c8b7d9-t4wlj");
+    press(UP, "\u{f700}");
+    assert_eq!(main_do(chosen_pod), "worker-6c7b9d4f88-q9zrt");
+    main_do(|| at_row(NSEventType::MouseMoved, 40.0, 4, 0));
+    assert_eq!(main_do(chosen_pod), "redis-0", "the mouse chooses as well");
+    let width = main_do(|| part("CrustPodRows").bounds().size.width);
+    main_do(|| at_row(NSEventType::MouseMoved, width - 30.0, 2, 0));
+    picture("pods-3");
+    main_do(|| type_question("web"));
+    wait("typing filters", || pod_names().len() == 3);
+    let height = main_do(|| pod_view().frame().size.height);
+    picture("pods-4");
+    main_do(|| type_question("no"));
+    wait("nothing is left", || pod_names().is_empty());
+    assert_eq!(main_do(|| pod_view().frame().size.height), height);
+    picture("pods-5");
+    for _ in 0..5 {
+        press(51, "\u{7f}");
+    }
+    wait("and everything is back", || pod_names().len() == 8);
+
+    press_command(RETURN, "\r");
+    let config = || app().pods().list(|l| l.config().cloned()).flatten();
+    wait("Command-Return opens the config", || config().is_some());
+    picture("pods-6");
+    wait("and there it is", || {
+        config().is_some_and(|c| c.text.is_some_and(|t| t.unwrap().starts_with("apiVersion")))
+    });
+    picture("pods-7");
+    press(121, "\u{f72d}");
+    picture("pods-8");
+    press_command(C, "c");
+    wait("Command-C copies all of it", move || {
+        copied().starts_with("apiVersion: v1\nkind: Pod")
+            && copied().trim_end().ends_with("phase: Running")
+    });
+    press(ESCAPE, "\u{1b}");
+    wait("Escape leads back to the list", || {
+        config().is_none() && is_ready() && pod_names().len() == 8
+    });
+    main_do(|| at_row(NSEventType::LeftMouseDown, width - 130.0, 0, 1));
+    wait("a click on Show config does the same", || {
+        config().is_some()
+    });
+    main_do(|| click("CrustPodView", 26.0, 24.0));
+    wait("and one on the arrow leads back", || {
+        config().is_none() && is_ready()
+    });
+
+    std::fs::write(place("recovered"), "").unwrap();
+    wait("the list keeps up", || {
+        pod_note().ends_with("8 pods, 1 is not ready")
+    });
+    let logs = "kubectl logs -f --tail=100 --context eu-prod -n payments web-7d9f8c6b5-x2k4p";
+    main_do(|| type_question("x2k4p"));
+    press(RETURN, "\r");
+    wait("Return shows the logs in the terminal", move || {
+        !is_open() && pod_view().isHidden() && screen().contains(logs) && has_terminal_focus()
+    });
+    wait("live", || screen().matches("GET /health").count() > 2);
+    assert_eq!(main_do(tabs).1, count);
+    picture("pods-9");
+
+    click_cluster();
+    wait("open again", is_ready);
+    main_do(|| at_row(NSEventType::LeftMouseDown, 40.0, 1, 1));
+    main_do(|| at_row(NSEventType::LeftMouseDown, 40.0, 1, 2));
+    wait(
+        "a busy tab goes on, and a new one shows the logs",
+        move || {
+            let logs = "KUBECONFIG=";
+            tabs().1 == count + 1 && screen().contains(logs) && screen().contains("GET /health")
+        },
+    );
+    assert!(!main_do(is_open));
+    main_do(|| key(C, "\u{3}", NSEventModifierFlags::Control));
+    wait("Control-C ends them", at_prompt);
+    main_do(|| command(W, "w"));
+    wait("back in the first tab", move || tabs().1 == count);
+    main_do(|| key(C, "\u{3}", NSEventModifierFlags::Control));
+    wait("free again", at_prompt);
+
+    main_do(|| type_text("echo half a line"));
+    pause(200);
+    click_cluster();
+    wait("open", is_ready);
+    press(RETURN, "\r");
+    wait("nothing is run behind something half typed", move || {
+        tabs().1 == count + 1 && screen().contains("GET /health")
+    });
+    main_do(|| key(C, "\u{3}", NSEventModifierFlags::Control));
+    wait("over", at_prompt);
+    main_do(|| command(W, "w"));
+    wait("the line is still there", move || {
+        tabs().1 == count && screen().trim_end().ends_with("> echo half a line")
+    });
+    main_do(|| key(C, "\u{3}", NSEventModifierFlags::Control));
+
+    for (name, complaint, note) in [
+        (
+            "pods-10",
+            "Unable to connect to the server: dial tcp 10.20.0.1:6443: i/o timeout",
+            "eu-prod does not answer: Maybe the VPN is off.",
+        ),
+        (
+            "pods-11",
+            "Error from server (Forbidden): pods is forbidden: User \"dev\" cannot list resource \"pods\" in API group \"\" in the namespace \"payments\"",
+            "You may not see the pods in payments: Your account on eu-prod is missing the right to list them.",
+        ),
+    ] {
+        std::fs::write(place("complaint"), complaint).unwrap();
+        click_cluster();
+        wait(note, move || pod_note() == note);
+        picture(name);
+        std::fs::remove_file(place("complaint")).unwrap();
+        main_do(|| {
+            let width = pod_view().bounds().size.width;
+            click("CrustPodView", width - 40.0, 24.0);
+        });
+        wait("Try again tries again", is_ready);
+        press(ESCAPE, "\u{1b}");
+        wait("Escape closes it", move || {
+            !is_open() && has_terminal_focus()
+        });
+    }
+
+    click_cluster();
+    wait("open", is_ready);
+    main_do(|| command(K, "k"));
+    wait("Command-K takes its place", move || {
+        !is_open() && pod_view().isHidden() && phase() == Some(Phase::Asking)
+    });
+    click_cluster();
+    wait("and the other way round", move || {
+        is_open() && phase().is_none() && ask_line().isHidden()
+    });
+    wait("ready", is_ready);
+    click_cluster();
+    wait("a second click closes it", move || !is_open());
+
+    main_do(|| {
+        let bar = part("CrustStatusBar");
+        bar.updateTrackingAreas();
+        let owners = bar.trackingAreas().into_iter().map(|a| a.owner());
+        let owners: Vec<_> = owners.flatten().collect();
+        let own = |o: &Retained<AnyObject>| std::ptr::eq(&**o, (&*bar as *const NSView).cast());
+        assert_eq!(owners.iter().filter(|o| own(o)).count(), 1);
+        assert!(
+            owners.iter().any(|o| !own(o)),
+            "the tooltips are still there"
+        );
+    });
+
+    main_do(|| command(T, "t"));
+    wait("a second tab", move || {
+        tabs() == (count, count + 1) && at_prompt()
+    });
+    run_line("sleep 3; exit");
+    main_do(|| command(18, "1"));
+    wait("the first", || tabs().0 == 0);
+    click_cluster();
+    for (code, char) in [(W, "w"), (14, "e"), (7, "x"), (51, "\u{7f}"), (11, "b")] {
+        press(code, char);
+    }
+    assert!(
+        main_do(pod_names).is_empty(),
+        "the cluster was too fast for this"
+    );
+    wait("what is typed too early is not lost", || {
+        pod_names().len() == 3 && has_field()
+    });
+    wait("another tab ends", move || tabs().1 == count);
+    assert!(
+        main_do(is_open) && main_do(has_field),
+        "that does not matter here"
+    );
+    for _ in 0..3 {
+        press(51, "\u{7f}");
+    }
+
+    let complaint = "error: You must be logged in to the server (Unauthorized)";
+    std::fs::write(place("complaint"), complaint).unwrap();
+    let note = "payments: on eu-prod · 8 pods, but you are not signed in any more";
+    wait("an old list says so", move || pod_note() == note);
+    picture("pods-14");
+    std::fs::remove_file(place("complaint")).unwrap();
+    main_do(|| {
+        let width = pod_view().bounds().size.width;
+        click("CrustPodView", width - 14.0 - 200.0 - 12.0 - 30.0, 24.0);
+    });
+    wait("Try again helps there as well", || {
+        pod_note() == "payments: on eu-prod · 8 pods, 1 is not ready" && has_field()
+    });
+    click_cluster();
+    click_cluster();
+    wait("open", is_ready);
+    main_do(|| app().focus_terminal());
+    std::fs::copy(place("staging"), place("eu-prod")).unwrap();
+    run_line("");
+    wait("the list goes where the next command would go", || {
+        pod_note().starts_with("No pods from shop") || pod_note().starts_with("shop: on staging")
+    });
+    main_do(|| {
+        main_window().setContentSize(NSSize::new(380.0, 420.0));
+    });
+    std::fs::remove_file(place("recovered")).unwrap();
+    std::fs::write(
+        place("eu-prod"),
+        std::fs::read_to_string(place("staging"))
+            .unwrap()
+            .replace("staging", "eu-prod")
+            .replace("shop", "payments"),
+    )
+    .unwrap();
+    run_line("");
+    wait("and back", || pod_names().len() == 8);
+    picture("pods-12");
+    main_do(|| {
+        main_window().setContentSize(NSSize::new(620.0, 500.0));
+    });
+    picture("pods-13");
+    click_cluster();
+    main_do(|| {
+        main_window().setContentSize(NSSize::new(960.0, 600.0));
     });
 
     println!("a new version");

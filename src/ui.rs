@@ -166,6 +166,32 @@ pub fn draw_chevrons(area: NSRect, colors: [&NSColor; 3]) {
     }
 }
 
+/// Lets a view know where the mouse is.
+pub fn track(view: &NSView) {
+    for area in view.trackingAreas() {
+        // The others are its tooltips.
+        let owner = area.owner();
+        if owner.is_some_and(|o| std::ptr::eq(&*o, (view as *const NSView).cast())) {
+            view.removeTrackingArea(&area);
+        }
+    }
+    let options = NSTrackingAreaOptions::MouseEnteredAndExited
+        | NSTrackingAreaOptions::MouseMoved
+        | NSTrackingAreaOptions::ActiveInKeyWindow
+        | NSTrackingAreaOptions::InVisibleRect;
+    // SAFETY: The view has the methods for these events, and it owns the area.
+    let area = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            view.bounds(),
+            options,
+            Some(view),
+            None,
+        )
+    };
+    view.addTrackingArea(&area);
+}
+
 pub fn mods(event: &NSEvent) -> Mods {
     let f = event.modifierFlags();
     Mods {

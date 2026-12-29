@@ -16,6 +16,14 @@ checkout=$PWD
 say() { printf '\n==> %s\n' "$*"; }
 stop() { printf '\n%s\n' "$*" >&2; exit 1; }
 
+# What the changelog says about a version, without its heading.
+changes() {
+    awk -v version="$1" '
+        /^## / { is_it = $2 == version; next }
+        is_it && (begun || NF) { begun = 1; print }
+    ' CHANGELOG.md
+}
+
 dry=
 case "${1:-}" in
     '') ;;
@@ -45,7 +53,7 @@ if [ -z "$version" ]; then
     [ -n "$dry" ] || stop "Nothing to release: the version in Cargo.toml is not higher than the last release."
     version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 fi
-grep -q "^## $version " CHANGELOG.md || stop "CHANGELOG.md has no entry for $version."
+[ -n "$(changes "$version")" ] || stop "CHANGELOG.md has no entry for $version."
 
 is_on_master() { [ "$(gh api "repos/$repo/commits/master" --jq .sha)" = "$commit" ]; }
 if [ -z "$dry" ]; then
@@ -117,7 +125,12 @@ if echo "$tags" | grep -qxF "v$version"; then
 fi
 is_on_master || stop "Somebody has pushed to master in the meantime. Nothing published."
 
-cat > notes.md <<'NOTES'
+# What is new comes first, in the words of the changelog.
+changes "$version" > notes.md
+cat >> notes.md <<'NOTES'
+
+### Installing it
+
 For Macs with Apple silicon and macOS 14 or later. Unpack the zip and move Crust to your Applications folder.
 
 The app is not notarized by Apple, so macOS refuses to open it at first. You can allow it in System Settings under Privacy & Security, or with `xattr -d com.apple.quarantine /Applications/Crust.app`.

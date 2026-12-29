@@ -1,8 +1,8 @@
 //! Everything about Kubernetes: which cluster the next command would reach, which commands are
 //! worth repeating after they broke, and what can be done with a pod on the screen.
 //!
-//! kubectl is never called. Its configuration is read from the same files, and the rest is text
-//! that is on the screen anyway.
+//! kubectl is not called for any of this. Its configuration is read from the same files, and the
+//! rest is text that is on the screen anyway. The list of pods is another matter, see `kubectl`.
 
 use std::fs;
 use std::ops::Range;
@@ -440,7 +440,8 @@ fn words(line: &[char]) -> Vec<Range<usize>> {
     words
 }
 
-fn is_name(name: &str) -> bool {
+/// Whether something can be the name of a pod or a namespace, and nothing else than that.
+pub fn is_name(name: &str) -> bool {
     let inside = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
     name.len() <= 253
         && name.starts_with(inside)
@@ -511,11 +512,32 @@ fn read_source(command: &str) -> Option<Source> {
 }
 
 impl Pod {
+    /// One of the current context.
+    pub fn new(name: &str, namespace: &str, context: &str, is_oc: bool) -> Pod {
+        Pod {
+            name: name.into(),
+            source: Source {
+                is_oc,
+                namespace: Some(quote(namespace)),
+                // If the shell has moved on to another cluster, an error is better than the logs of
+                // a pod there with the same name.
+                context: Some(quote(context)),
+                ..Source::default()
+            },
+        }
+    }
+
     pub fn title(&self) -> String {
         match &self.source.namespace {
             Some(namespace) => format!("{} in {namespace}", self.name),
             None => self.name.clone(),
         }
+    }
+
+    /// The command that follows its logs.
+    pub fn logs(&self, kubeconfig: Option<&str>) -> String {
+        let [(_, logs), ..] = self.commands(kubeconfig);
+        logs
     }
 
     /// What can be done with it, with a name for the menu. `kubeconfig` is for a tab that does not
@@ -940,5 +962,21 @@ we|b-x2k    0/1     CrashLoopBackOff   12 (3m ago)   3d";
             "> export KUBECONFIG=/a\n> kubectl get po"
         ));
         assert!(!is_only_for_this("> kubectl get po"));
+    }
+
+    #[test]
+    fn a_pod_from_the_list_of_crust() {
+        let logs = |pod: Pod, kubeconfig| pod.logs(kubeconfig);
+        assert_eq!(
+            logs(Pod::new("web-1", "shop", "eu-prod", false), None),
+            "kubectl logs -f --tail=100 --context eu-prod -n shop web-1"
+        );
+        assert_eq!(
+            logs(
+                Pod::new("web-1", "$(reboot)", "a b", true),
+                Some("my configs/eu")
+            ),
+            r"KUBECONFIG=my\ configs/eu oc logs -f --tail=100 --context a\ b -n \$\(reboot\) web-1"
+        );
     }
 }

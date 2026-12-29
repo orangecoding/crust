@@ -16,7 +16,7 @@ use crate::kube::Context;
 use crate::limits::{Assistant, Limits, Used};
 use crate::metrics::{Sample, format_bytes};
 use crate::theme::Rgb;
-use crate::ui::{bar_color, color, draw_text, font, rect, symbol, text};
+use crate::ui::{self, bar_color, color, draw_text, font, rect, symbol, text};
 
 pub const HEIGHT: f64 = 26.0;
 /// Readings kept for the graphs. At one every two seconds that is a bit over two minutes.
@@ -40,6 +40,9 @@ pub struct Ivars {
     git: RefCell<Option<Summary>>,
     kube: RefCell<Option<Context>>,
     kube_area: Cell<NSRect>,
+    /// The mouse is on the cluster, or the list of its pods is open.
+    is_pointed: Cell<bool>,
+    is_open: Cell<bool>,
     limits: Cell<Limits>,
     /// Whose limits these are.
     owner: Cell<Assistant>,
@@ -69,9 +72,33 @@ define_class!(
             self.draw();
         }
 
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
+            ui::track(self);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.set_pointed(self.is_on_kube(event));
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _: &NSEvent) {
+            self.set_pointed(false);
+        }
+
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            let area = self.kube_area();
+            self.addCursorRect_cursor(area, &NSCursor::pointingHandCursor());
+        }
+
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            if let Some(window) = self.window() {
+            if self.is_on_kube(event) {
+                app().pods().toggle();
+            } else if let Some(window) = self.window() {
                 window.performWindowDragWithEvent(event);
             }
         }
@@ -104,6 +131,8 @@ impl StatusBar {
             git: RefCell::default(),
             kube: RefCell::default(),
             kube_area: Cell::default(),
+            is_pointed: Cell::default(),
+            is_open: Cell::default(),
             limits: Cell::default(),
             owner: Cell::default(),
             limits_area: Cell::new(NSRect::ZERO),
@@ -136,6 +165,29 @@ impl StatusBar {
         }
     }
 
+    /// The cluster stays lit as long as its pods are listed.
+    pub fn set_open(&self, is_open: bool) {
+        if self.ivars().is_open.replace(is_open) != is_open {
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    fn set_pointed(&self, is_pointed: bool) {
+        if self.ivars().is_pointed.replace(is_pointed) != is_pointed {
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    /// Where the cluster is, if there is one.
+    pub fn kube_area(&self) -> NSRect {
+        self.ivars().kube_area.get()
+    }
+
+    fn is_on_kube(&self, event: &NSEvent) -> bool {
+        let at = self.convertPoint_fromView(event.locationInWindow(), None);
+        NSPointInRect(at, self.kube_area())
+    }
+
     pub fn set_limits(&self, owner: Assistant, limits: Limits) {
         let iv = self.ivars();
         let same = iv.owner.replace(owner) == owner;
@@ -165,7 +217,7 @@ impl StatusBar {
         let context = self.ivars().kube.borrow().clone().unwrap_or_default();
         let namespace = context.namespace.as_deref().unwrap_or("default");
         NSString::from_str(&format!(
-            "Kubernetes\nContext: {}\nCluster: {}\nNamespace: {namespace}",
+            "Kubernetes\nContext: {}\nCluster: {}\nNamespace: {namespace}\nClick for the pods",
             context.name, context.cluster
         ))
     }
@@ -177,6 +229,9 @@ impl StatusBar {
         let same = iv.limits_area.replace(limits) == limits;
         if iv.kube_area.replace(kube) != kube || !same {
             self.removeAllToolTips();
+            if let Some(window) = self.window() {
+                window.invalidateCursorRectsForView(self);
+            }
             for area in [limits, kube] {
                 if area.size.width > 0.0 {
                     let owner: &AnyObject = self;
@@ -296,10 +351,19 @@ impl StatusBar {
                 ansi[12]
             };
             start -= KUBE + room;
+            // Without the gap the pen leaves behind, but with some room on both sides.
+            kube_area = rect(start - 6.0, 0.0, KUBE + room + 3.0, bounds.size.height);
+            let light = match (self.ivars().is_open.get(), self.ivars().is_pointed.get()) {
+                (true, _) => 0.16,
+                (_, true) => 0.12,
+                _ => 0.0,
+            };
+            color(settings.theme.fg, light).setFill();
+            let back = rect(kube_area.origin.x, 3.0, kube_area.size.width, 20.0);
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(back, 5.0, 5.0).fill();
             pen.x = start;
             pen.icon("helm", tint);
             pen.place(label, room, tint);
-            kube_area = rect(start, 0.0, KUBE + room, bounds.size.height);
         }
         self.place_tooltips(limits_area, kube_area);
     }

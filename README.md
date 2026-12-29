@@ -163,13 +163,20 @@ An unfinished merge, rebase or the like is named there, too. A repository can br
 
 The status bar shows the context and the namespace the next `kubectl` would use. It turns red if one of the names, or that of the cluster, looks like production: `prod`, `prd` or `live`, but not `non-prod` or `preprod`. Point at it for the full names. In a tab that is connected over SSH there is nothing, because the server has its own idea of that.
 
-Crust reads this from the files `kubectl` uses, and never calls `kubectl` itself. If a tab has its own `KUBECONFIG`, Crust finds out from the next program you run in it. When your shell sets it at the start, a new tab shows nothing until then, rather than the wrong cluster.
+Crust reads this from the files `kubectl` uses. If a tab has its own `KUBECONFIG`, Crust finds out from the next program you run in it. When your shell sets it at the start, a new tab shows nothing until then, rather than the wrong cluster.
+
+Click on it and a list opens above the status bar: the pods in that namespace, with their status, how many containers are ready, the restarts and the age. What is broken comes first, and pods of finished jobs are left out. It keeps itself up to date every few seconds. Type to filter it, choose with the mouse or with the arrow keys.
+
+- **Show logs** (Return, or a double click) runs `kubectl logs -f --tail=100` for that pod in the terminal, right away, with the context and the namespace of the list. If something is running in the tab, or you have begun to type there, the logs go to a new tab.
+- **Show config** (Cmd+Return) shows its YAML in the same place. Cmd+C copies all of it, Escape leads back to the list.
+
+For the list and the config, Crust calls your `kubectl` (or `oc`) in the background, and only ever with `get`. It asks your login shell once where that is and which variables the sign-in may need, because Crust itself is not started from a shell. As long as the list is closed, nothing is asked.
 
 If a `port-forward`, a `logs -f` or a shell in a pod breaks off, the same command is back at the prompt and Return starts it again, just like with SSH. If you end it with Ctrl+C or `exit`, it stays that way. Commands with a pipe or a `>` are left alone, and so is `logs -f` when the pod simply ends, because it says nothing then.
 
 Hold Cmd and click on a pod in the output of `kubectl get pods`, or on something like `pod/web-1`, and choose between its logs, its description and a shell. The command goes to the prompt with the namespace and context of the list, and it is yours to run or to change. If the tab is busy, it goes to a new one. When Crust cannot tell for sure which namespace or cluster the list was from, for instance with `-n $NS`, there is no menu.
 
-You can switch off the part in the status bar in the settings. All of this knows `kubectl`, `kubecolor` and `oc`, also behind an alias, but not k9s.
+You can switch off the part in the status bar in the settings, and the list with it. All of this knows `kubectl`, `kubecolor` and `oc`, also behind an alias, but not k9s.
 
 ## Claude Code
 

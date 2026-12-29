@@ -103,7 +103,7 @@ impl Drop for Asking {
 }
 
 /// Sends a signal to the program and everything it has started. Returns whether it still runs.
-fn stop(running: &Mutex<Option<i32>>, signal: i32) -> bool {
+pub fn stop(running: &Mutex<Option<i32>>, signal: i32) -> bool {
     // As long as its number is there and locked, it cannot belong to somebody else.
     let running = running.lock().unwrap();
     if let Some(group) = *running {

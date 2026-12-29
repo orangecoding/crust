@@ -9,6 +9,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -96,6 +97,7 @@ fn main() {
     defaults.setInteger_forKey(2, ns_string!("selectedTab"));
     catch_opening();
     catch_menus();
+    catch_window_pulls();
     std::thread::spawn(move || {
         while !main_do(|| try_app().is_some()) {
             pause(10);
@@ -554,9 +556,14 @@ fn click(class_name: &str, x: f64, y: f64) {
 
 /// Any other thing a mouse does to the tabs, halfway between top and bottom.
 fn mouse(kind: NSEventType, x: f64, clicks: isize) {
+    mouse_below(0.0, kind, x, clicks);
+}
+
+/// The same some way below the middle.
+fn mouse_below(down: f64, kind: NSEventType, x: f64, clicks: isize) {
     let (window, view) = (main_window(), part("CrustTabBar"));
     let middle = view.bounds().size.height / 2.0;
-    let at = view.convertPoint_toView(NSPoint::new(x, middle), None);
+    let at = view.convertPoint_toView(NSPoint::new(x, middle + down), None);
     let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
         kind, at, NSEventModifierFlags::empty(), 0.0, window.windowNumber(), None, 0, clicks, 1.0,
     );
@@ -565,8 +572,45 @@ fn mouse(kind: NSEventType, x: f64, clicks: isize) {
         match kind {
             NSEventType::LeftMouseDown => msg_send![&view, mouseDown: event],
             NSEventType::LeftMouseDragged => msg_send![&view, mouseDragged: event],
+            NSEventType::MouseMoved => msg_send![&view, mouseMoved: event],
             _ => msg_send![&view, mouseUp: event],
         }
+    }
+}
+
+/// Whether the system moves the window by itself if somebody pulls at this place of the tabs. That
+/// happens outside of the app, so none of the events made here would show it.
+fn system_moves_window(x: f64) -> bool {
+    let (window, view) = (main_window(), part("CrustTabBar"));
+    let middle = view.bounds().size.height / 2.0;
+    let at = view.convertPoint_toView(NSPoint::new(x, middle), None);
+    let areas: Option<Retained<NSString>> =
+        unsafe { msg_send![&window, _lastDragRegionDataDescription] };
+    // One "{{x, y}, {width, height}}" per line.
+    areas.is_some_and(|text| {
+        text.to_string().lines().any(|line| {
+            let area = NSRectFromString(&NSString::from_str(line.trim()));
+            let (from, size) = (area.origin, area.size);
+            (from.x..from.x + size.width).contains(&at.x)
+                && (from.y..from.y + size.height).contains(&at.y)
+        })
+    })
+}
+
+/// How often the tabs have handed the window to the user. For real, it would stick to the mouse.
+static WINDOW_PULLS: AtomicUsize = AtomicUsize::new(0);
+
+fn catch_window_pulls() {
+    extern "C-unwind" fn pull(_: &AnyObject, _: Sel, _: &NSEvent) {
+        WINDOW_PULLS.fetch_add(1, Ordering::SeqCst);
+    }
+    let method = NSWindow::class().instance_method(sel!(performWindowDragWithEvent:));
+    // SAFETY: It has the signature of the method it replaces.
+    unsafe {
+        type Pull = extern "C-unwind" fn(&AnyObject, Sel, &NSEvent);
+        method
+            .unwrap()
+            .set_implementation(std::mem::transmute::<Pull, Imp>(pull));
     }
 }
 
@@ -576,14 +620,17 @@ fn middle(i: usize) -> f64 {
     80.0 + (i as f64 + 0.5) * room / tabs().1 as f64
 }
 
-fn save(view: &NSView, folder: &std::path::Path, name: &str) {
+fn picture(view: &NSView) -> Vec<u8> {
     let bounds = view.bounds();
     let rep = view.bitmapImageRepForCachingDisplayInRect(bounds).unwrap();
     view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
     let empty = NSDictionary::new();
     let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &empty) };
-    let path = folder.join(format!("{name}.png"));
-    std::fs::write(path, png.unwrap().to_vec()).unwrap();
+    png.unwrap().to_vec()
+}
+
+fn save(view: &NSView, folder: &std::path::Path, name: &str) {
+    std::fs::write(folder.join(format!("{name}.png")), picture(view)).unwrap();
 }
 
 /// Index of the selected tab and number of tabs.
@@ -813,6 +860,48 @@ fn script(folder: &std::path::Path) {
     wait("a tab can be dragged to another place", || {
         tabs() == (0, 3) && saved_tabs()[0] == "/usr/lib"
     });
+    for i in 0..3 {
+        let moves = main_do(|| system_moves_window(middle(i)));
+        assert!(!moves, "the system moves the window along with tab {i}");
+    }
+    // Where the tab and the window are afterwards.
+    let state = || (tabs(), WINDOW_PULLS.load(Ordering::SeqCst));
+    let (after, pictures) = main_do(|| {
+        // Further than the tab can go, so that it is exactly in its place while it is held.
+        let (from, to) = (middle(0), middle(2) + 30.0);
+        mouse(NSEventType::MouseMoved, from, 0);
+        mouse(NSEventType::LeftMouseDown, from, 1);
+        // No hand is steady when it begins to pull.
+        mouse_below(5.0, NSEventType::LeftMouseDragged, from + 3.0, 1);
+        mouse_below(5.0, NSEventType::LeftMouseDragged, from + 12.0, 1);
+        mouse_below(5.0, NSEventType::LeftMouseDragged, to, 1);
+        let held = picture(&part("CrustTabBar"));
+        mouse_below(5.0, NSEventType::LeftMouseUp, to, 1);
+        let dropped = picture(&part("CrustTabBar"));
+        mouse(NSEventType::MouseMoved, to, 0);
+        (state(), [held, dropped, picture(&part("CrustTabBar"))])
+    });
+    assert_eq!(after, ((2, 3), 0), "a shaky start moves the tab");
+    let [held, dropped, pointed_at] = pictures;
+    assert!(held == pointed_at, "the tab in the hand is not lit up");
+    assert!(dropped == pointed_at, "another one is lit up after that");
+    let after = main_do(|| {
+        mouse(NSEventType::LeftMouseDown, middle(2), 1);
+        mouse(NSEventType::LeftMouseDragged, middle(0), 1);
+        mouse(NSEventType::LeftMouseUp, middle(0), 1);
+        state()
+    });
+    assert_eq!(after, ((0, 3), 0), "and back again");
+    let after = main_do(|| {
+        let from = middle(0);
+        mouse(NSEventType::LeftMouseDown, from, 1);
+        mouse_below(8.0, NSEventType::LeftMouseDragged, from + 1.0, 1);
+        mouse_below(20.0, NSEventType::LeftMouseDragged, from + 3.0, 1);
+        mouse_below(20.0, NSEventType::LeftMouseUp, from + 3.0, 1);
+        state()
+    });
+    assert_eq!(after, ((0, 3), 1), "pulling down moves the window");
+    println!("  ok: a drag moves either the tab or the window");
     let edit = |text: &str| {
         main_do(|| {
             mouse(NSEventType::LeftMouseDown, middle(0), 2);

@@ -22,6 +22,8 @@ const CLOSE: f64 = 24.0;
 const ROOMY: f64 = 110.0;
 /// How far the pointer has to move until a click becomes a drag.
 const SLACK: f64 = 4.0;
+/// The same up or down, which takes the window along instead of the tab.
+const PULL: f64 = 12.0;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tab {
@@ -87,6 +89,15 @@ define_class!(
         #[unsafe(method(mouseDownCanMoveWindow))]
         fn mouse_down_can_move_window(&self) -> bool {
             false
+        }
+
+        /// The answer above does not count in the title bar. There the system moves the window by
+        /// itself, together with the tab in the user's hand, unless a view keeps its place out of
+        /// it. Apple does not document this. Should it go away, everything is as it was before.
+        #[unsafe(method(_opaqueRectForWindowMoveWhenInTitlebar))]
+        fn keeps_the_window_still(&self) -> NSRect {
+            let (left, size) = (self.left(), self.bounds().size);
+            rect(left, 0.0, (size.width - left).max(0.0), size.height)
         }
 
         #[unsafe(method(drawRect:))]
@@ -168,9 +179,12 @@ define_class!(
         }
 
         #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, _event: &NSEvent) {
+        fn mouse_up(&self, event: &NSEvent) {
             if self.ivars().drag.take().is_some() {
                 self.setNeedsDisplay(true);
+                let at = self.position(event);
+                let inside = self.mouse_inRect(at, self.bounds());
+                self.set_hover(self.tab_at(at.x).filter(|_| inside));
             }
         }
 
@@ -244,10 +258,17 @@ impl TabBar {
         let Some(from) = position else { return };
         let (right, down) = (pointer.x - d.start.x, pointer.y - d.start.y);
         if d.x.is_none() {
-            if right.abs().max(down.abs()) < SLACK {
+            // No hand is steady when it begins to pull. Only a clear way up or down means the window.
+            let sideways = 2.0 * right.abs() >= down.abs();
+            let far = if sideways {
+                right.abs() >= SLACK
+            } else {
+                down.abs() >= PULL
+            };
+            if !far {
                 return;
             }
-            if down.abs() > right.abs() {
+            if !sideways {
                 // Tabs only move sideways. With several of them there is hardly any other place left
                 // to take hold of the window.
                 let click = d.click.clone();
@@ -271,6 +292,8 @@ impl TabBar {
         if to != from {
             app().move_tab(from, to);
         }
+        // The pointer does not tell while the button is down.
+        iv.hover.set(Some(to));
         self.setNeedsDisplay(true);
     }
 

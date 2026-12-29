@@ -2,6 +2,14 @@
 
 What is new in Crust, latest version first. The downloads are on the [releases page](https://github.com/orangecoding/crust/releases).
 
+## 2.0.1 (2026-12-29)
+
+### Fixed
+
+- Dragging a tab moves only the tab. Before, macOS could take hold of the whole window at the same time.
+- A drag that begins a little crooked still moves the tab. To move the window by a tab, pull it clearly up or down.
+- The × and the highlight stay with the tab you are dragging and no longer end up on another one.
+
 ## 2.0.0 (2026-12-28)
 
 ### New

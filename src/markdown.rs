@@ -7,6 +7,8 @@ pub struct Span {
     pub bold: bool,
     pub code: bool,
     pub link: Option<String>,
+    /// Of a block of code, as it is written behind the fence.
+    pub language: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +26,7 @@ pub enum Block {
 /// Reads as much Markdown as a changelog and a short answer need. The answer may still be on its way.
 pub fn blocks(markdown: &str) -> Vec<(Block, Vec<Span>)> {
     let mut blocks: Vec<(Block, String)> = Vec::new();
+    let mut languages = Vec::new();
     let mut goes_on = false;
     let mut lines = markdown.lines();
     while let Some(raw) = lines.next() {
@@ -49,6 +52,7 @@ pub fn blocks(markdown: &str) -> Vec<(Block, Vec<Span>)> {
                 Some(command) => (Block::Command, command),
                 None => (Block::Code, code.join("\n")),
             });
+            languages.push(language.trim().to_string());
             goes_on = false;
         } else if level > 0 && line[level..].starts_with(' ') {
             blocks.push((Block::Heading(level), line[level..].trim().into()));
@@ -64,11 +68,13 @@ pub fn blocks(markdown: &str) -> Vec<(Block, Vec<Span>)> {
             goes_on = true;
         }
     }
+    let mut languages = languages.into_iter();
     let read = |(block, text): (Block, String)| match block {
         Block::Command | Block::Code => {
             let code = Span {
                 text,
                 code: true,
+                language: languages.next().filter(|l| !l.is_empty()),
                 ..Span::default()
             };
             (block, vec![code])
@@ -216,6 +222,14 @@ mod tests {
         for odd in ["a ** b", "`", "[x]", "[x](y", "2 * 3"] {
             assert_eq!(spans(odd), [span(odd)], "{odd}");
         }
+    }
+
+    #[test]
+    fn code_knows_its_language() {
+        let answer = blocks("```sh\nls\n```\nand\n```\na\n```\n```rust \nfn a() {}");
+        let languages = answer.iter().map(|(_, s)| s[0].language.as_deref());
+        let wanted = [Some("sh"), None, None, Some("rust")];
+        assert_eq!(languages.collect::<Vec<_>>(), wanted);
     }
 
     #[test]

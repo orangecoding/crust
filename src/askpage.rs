@@ -13,12 +13,15 @@ use objc2_foundation::*;
 use crate::links::{self, Target};
 use crate::markdown::{Block, Span};
 use crate::secrets::BLACK;
+use crate::syntax;
 use crate::theme::{Rgb, Theme};
 use crate::ui::{self, Look, color, paragraph, rect};
 use crate::verdict::Verdict;
 
 /// Between two pieces.
 const GAP: f64 = 12.0;
+/// In front of a box, which belongs to what is above it.
+const GAP_BOX: f64 = 8.0;
 /// Around the text in a box.
 const PADDING: (f64, f64) = (14.0, 11.0);
 /// Longer lines are hard to read.
@@ -44,6 +47,9 @@ pub struct Colors {
     pub yellow: Retained<NSColor>,
     pub green: Retained<NSColor>,
     pub blue: Retained<NSColor>,
+    /// Names and the like in the middle of a sentence.
+    pub name: Retained<NSColor>,
+    theme: Theme,
 }
 
 impl Colors {
@@ -62,6 +68,8 @@ impl Colors {
             yellow: ansi(11),
             green: ansi(10),
             blue: ansi(12),
+            name: ansi(14),
+            theme: theme.clone(),
         }
     }
 
@@ -251,7 +259,13 @@ impl AskPage {
 
     fn fill(&self, width: f64, colors: &Colors, pieces: Vec<(Kind, Flow)>) -> f64 {
         let mut y = 0.0;
+        let mut gap = [0.0, 0.0];
         let place = |(kind, flow): (Kind, Flow)| {
+            y += gap[matches!(kind, Kind::Code(_)) as usize];
+            gap = match kind {
+                Kind::Question => [GAP, GAP],
+                _ => [GAP, GAP_BOX],
+            };
             let height = match kind {
                 Kind::Code(_) => flow.size.height + 2.0 * PADDING.1,
                 _ => flow.size.height,
@@ -262,7 +276,7 @@ impl AskPage {
                 y,
                 height,
             };
-            y += height + GAP;
+            y += height;
             piece
         };
         let pieces: Vec<Piece> = pieces.into_iter().map(place).collect();
@@ -300,12 +314,13 @@ impl AskPage {
                 text: question.into(),
                 ..Span::default()
             };
-            let (text, _) = paragraph(false, &[span], look(false), &colors.text);
+            // The user knows it already. The answer is what counts.
+            let (text, _) = paragraph(false, &[span], look(false), &colors.grey);
             pieces.push((Kind::Question, Flow::new(&text, width - SIGN, Vec::new())));
         }
         let mut number = 0;
         for (block, spans) in answer {
-            let code = || code_text(&spans[0].text, 13.0, &colors.text);
+            let code = || colored_code(&spans[0], colors);
             let room = width - 2.0 * PADDING.0;
             match block {
                 Block::Command => {
@@ -324,6 +339,9 @@ impl AskPage {
                     let look = look(matches!(block, Block::Heading(_)));
                     let is_item = *block == Block::Item;
                     let (text, ranges) = paragraph(is_item, spans, look, &colors.text);
+                    for (_, range) in spans.iter().zip(&ranges).filter(|(s, _)| s.code) {
+                        tint(&text, *range, &colors.name);
+                    }
                     let links = find_links(spans, &ranges, directory);
                     for (range, _) in &links {
                         underline(&text, *range, &colors.blue);
@@ -340,9 +358,7 @@ impl AskPage {
     pub fn show_message(&self, width: f64, colors: &Colors, message: &str) -> f64 {
         let text = code_text(message, 12.0, &colors.text);
         let whole = NSString::from_str(message);
-        let tint = |range: NSRange, color: &NSColor| unsafe {
-            text.addAttribute_value_range(NSForegroundColorAttributeName, color, range);
-        };
+        let tint = |range: NSRange, color: &NSColor| tint(&text, range, color);
         // The rules are always the same, and not what one wants to look at.
         let rules = whole.rangeOfString(ns_string!("\n---\n"));
         if rules.length > 0 {
@@ -493,6 +509,34 @@ fn code_text(code: &str, size: f64, color: &NSColor) -> Retained<NSMutableAttrib
     paragraph(false, &[span], look, color).0
 }
 
+/// In the colors of its language, as in nano.
+fn colored_code(code: &Span, colors: &Colors) -> Retained<NSMutableAttributedString> {
+    let text = code_text(&code.text, 13.0, &colors.text);
+    let language = code.language.as_deref().unwrap_or_default();
+    let mut at = 0;
+    for (line, kinds) in code
+        .text
+        .split('\n')
+        .zip(syntax::color_code(&code.text, language).unwrap_or_default())
+    {
+        for (c, kind) in line.chars().zip(kinds) {
+            let length = c.len_utf16();
+            if let Some(kind) = kind {
+                let color = color(kind.color(&colors.theme), 1.0);
+                tint(&text, NSRange::new(at, length), &color);
+            }
+            at += length;
+        }
+        at += line.ends_with('\r') as usize + 1;
+    }
+    text
+}
+
+fn tint(text: &NSMutableAttributedString, range: NSRange, color: &NSColor) {
+    // SAFETY: The attribute gets a value of the type it is documented with.
+    unsafe { text.addAttribute_value_range(NSForegroundColorAttributeName, color, range) };
+}
+
 /// Addresses, and files that exist. An answer often names the place in the code it is about.
 fn find_links(
     spans: &[Span],
@@ -511,9 +555,7 @@ fn find_links(
 
 fn underline(text: &NSMutableAttributedString, range: NSRange, color: &NSColor) {
     let style = NSNumber::new_isize(NSUnderlineStyle::Single.0);
-    // SAFETY: Each attribute gets a value of the type it is documented with.
-    unsafe {
-        text.addAttribute_value_range(NSForegroundColorAttributeName, color, range);
-        text.addAttribute_value_range(NSUnderlineStyleAttributeName, &style, range);
-    }
+    tint(text, range, color);
+    // SAFETY: The attribute gets a value of the type it is documented with.
+    unsafe { text.addAttribute_value_range(NSUnderlineStyleAttributeName, &style, range) };
 }

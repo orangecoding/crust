@@ -2,7 +2,8 @@
 """Prints the licenses of everything that ends up in the app apart from Crust itself.
 
 Reads the packages from Cargo and their texts from the sources Cargo has downloaded. Stops with an
-error if a text is missing, so that no release goes out without it.
+error if a text is missing, so that no release goes out without it. Only the one of Rust's standard
+library may be missing, because Rust from Homebrew comes without it. With --release it may not.
 """
 
 import html.parser
@@ -107,7 +108,11 @@ def standard_library():
     path = os.path.join(run("rustc", "--print", "sysroot").strip(), "share/doc/rust")
     path = os.path.join(path, "COPYRIGHT-library.html")
     if not os.path.exists(path):
-        sys.exit(f"The license of Rust's standard library is missing, expected it in {path}.")
+        missing = f"The license of Rust's standard library is missing, expected it in {path}."
+        if "--release" in sys.argv[1:]:
+            sys.exit(f"{missing} Rust from rustup has it.")
+        print(f"{missing} Fine for this Mac, but do not pass the app on.", file=sys.stderr)
+        return "This app was built with a Rust that comes without the text of its license."
     page = Text()
     page.feed(re.sub(r"(?s)<(head|style|script)\b.*?</\1>", "", read(path)))
     page.close()

@@ -75,7 +75,7 @@ say "Testing"
 cargo test --quiet --locked --lib --test render
 
 say "Building"
-./scripts/bundle.sh
+./scripts/bundle.sh --release
 ./scripts/sign.sh dist/Crust.app
 if grep -rqaF -e "$HOME" -e "$work" dist/Crust.app; then
     stop "The app contains paths of this Mac. Not publishing that."

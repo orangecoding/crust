@@ -1,5 +1,8 @@
 #!/bin/sh
 # Builds dist/Crust.app. Copy it to /Applications to install it.
+#
+#   ./scripts/bundle.sh             for this Mac
+#   ./scripts/bundle.sh --release   to pass it on, stops if the license of Rust itself is missing
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -17,7 +20,7 @@ cp "$target/release/crust" "$app/Contents/MacOS/crust"
 cp resources/icon.icns "$app/Contents/Resources/icon.icns"
 sed "s/VERSION/$version/" resources/Info.plist > "$app/Contents/Info.plist"
 cp LICENSE "$app/Contents/Resources/LICENSE.txt"
-python3 scripts/licenses.py > "$app/Contents/Resources/ThirdPartyLicenses.txt"
+python3 scripts/licenses.py "$@" > "$app/Contents/Resources/ThirdPartyLicenses.txt"
 xattr -cr "$app"
 codesign --force --sign - "$app"
 

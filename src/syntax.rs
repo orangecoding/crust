@@ -21,6 +21,8 @@ pub enum Kind {
     Text,
     Number,
     Comment,
+    /// What a command runs.
+    Program,
 }
 
 impl Kind {
@@ -29,6 +31,7 @@ impl Kind {
             Kind::Keyword => theme.ansi[5],
             Kind::Text => theme.ansi[2],
             Kind::Number => theme.ansi[3],
+            Kind::Program => theme.ansi[4],
             // Not the bright black, which some themes make almost as dark as the background.
             Kind::Comment => theme.dim(theme.fg),
         }
@@ -36,7 +39,8 @@ impl Kind {
 }
 
 type Row = Vec<char>;
-type Kinds = Vec<Option<Kind>>;
+/// Of a line, one for each character.
+pub type Kinds = Vec<Option<Kind>>;
 
 /// The code on a screen of nano.
 pub struct Page(Vec<Kinds>);
@@ -340,6 +344,80 @@ fn by_name(path: &str) -> Option<&'static Language> {
     let name = path.rsplit('/').next()?.to_lowercase();
     let ending = name.rsplit('.').next()?;
     LANGUAGES.iter().find(|l| has(l.files, ending))
+}
+
+/// `name` is what people write behind the fence of a block in Markdown.
+fn by_language(name: &str) -> Option<&'static Language> {
+    let name = name.to_lowercase();
+    let name = match name.as_str() {
+        "" => return None,
+        "shell" | "console" | "shell-session" | "fish" => "sh",
+        "rust" => "rs",
+        "golang" => "go",
+        "javascript" => "js",
+        "typescript" => "ts",
+        "kotlin" => "kt",
+        "csharp" | "c#" => "cs",
+        "c++" => "cpp",
+        "objective-c" | "objc" => "m",
+        "docker" => "dockerfile",
+        name => name,
+    };
+    LANGUAGES
+        .iter()
+        .find(|l| has(l.files, name) || has(l.programs, name))
+}
+
+/// The colors of code in an answer, line by line. In a shell the programs stand out as well.
+/// `None` if the language is not known here.
+pub fn color_code(code: &str, language: &str) -> Option<Vec<Kinds>> {
+    let language = by_language(language)?;
+    let rows: Vec<Row> = code.lines().map(|l| l.chars().collect()).collect();
+    let mut kinds = language.color(&rows);
+    if has(language.files, "sh") {
+        for (row, kinds) in rows.iter().zip(&mut kinds) {
+            mark_programs(row, kinds);
+        }
+    }
+    Some(kinds)
+}
+
+/// The first word, and the first one after everything that begins another command.
+fn mark_programs(row: &[char], kinds: &mut [Option<Kind>]) {
+    const BEFORE: &str = "if elif else then while until do time exec sudo";
+    const AROUND: &str = "for case select function in done fi esac";
+    let mut is_next = true;
+    let mut i = 0;
+    while i < row.len() {
+        let before = i.checked_sub(1).map(|b| row[b]);
+        if matches!(kinds[i], Some(Kind::Text | Kind::Comment)) || row[i] == ' ' {
+            // A program in quotes is rare, and what follows it is not one.
+            is_next &= row[i] == ' ';
+            i += 1;
+        } else if "|&;(".contains(row[i]) {
+            // Not `\;` of find, and not `2>&1`.
+            is_next = !matches!(before, Some('\\' | '>' | '<'));
+            i += 1;
+        } else {
+            let ends = |c: &char| " |&;()<>".contains(*c);
+            let length = row[i..].iter().position(ends).unwrap_or(row.len() - i);
+            let word: String = row[i..i + length].iter().collect();
+            // A variable for the command, as in `LANG=C ls`.
+            let is_value = word.contains('=') && !word.starts_with('-');
+            if is_next && !is_value {
+                if !has(AROUND, &word) && (word == "sudo" || !has(BEFORE, &word)) {
+                    kinds[i..i + length].fill(Some(Kind::Program));
+                }
+                is_next = has(BEFORE, &word);
+            } else if !has(AROUND, &word) {
+                // Only an argument, such as `-exec` or the `set` of kubectl.
+                let word = kinds[i..i + length].iter_mut();
+                word.filter(|k| **k == Some(Kind::Keyword))
+                    .for_each(|k| *k = None);
+            }
+            i += length.max(1);
+        }
+    }
 }
 
 fn by_first_line(line: &[char]) -> Option<&'static Language> {
@@ -665,6 +743,7 @@ mod tests {
             Some(Kind::Text) => 't',
             Some(Kind::Number) => 'n',
             Some(Kind::Comment) => 'c',
+            Some(Kind::Program) => 'p',
             None => '.',
         };
         let lines = text.lines().enumerate();
@@ -759,6 +838,61 @@ mod tests {
             kinds("a.html", "<a href=\"b\">don't 1</a><!-- c -->"),
             "kk......tttk.......kkkkcccccccccc"
         );
+    }
+
+    /// Shows the kinds below the code, with a letter for each.
+    fn drawn(code: &str, language: &str) -> String {
+        let letter = |k: &Option<Kind>| match k {
+            Some(Kind::Keyword) => 'k',
+            Some(Kind::Text) => 't',
+            Some(Kind::Number) => 'n',
+            Some(Kind::Comment) => 'c',
+            Some(Kind::Program) => 'p',
+            None => ' ',
+        };
+        let lines = color_code(code, language).unwrap();
+        let lines = lines
+            .iter()
+            .map(|l| l.iter().map(letter).collect::<String>());
+        lines.collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn programs_stand_out_in_a_command() {
+        for (code, wanted) in [
+            ("ls -l | sort -n 10", "pp      pppp    nn"),
+            ("LANG=C ls 2>&1 | wc", "       pp n  n   pp"),
+            ("sudo rm a; cd b && ls", "pppp pp    pp      pp"),
+            (r"find . \( -name a \) -exec du {} \; -print", "pppp"),
+            (r#"echo "a | b" 'c; d'"#, "pppp ttttttt tttttt"),
+            ("a=$(date) # ls", "    pppp  cccc"),
+            ("kubectl set image a", "ppppppp"),
+            ("for i in a; do ls; done", "kkk   kk    kk pp  kkkk"),
+        ] {
+            assert_eq!(drawn(code, "sh").trim_end(), wanted, "{code}");
+        }
+    }
+
+    #[test]
+    fn languages_go_by_what_stands_behind_the_fence() {
+        assert_eq!(drawn("let a = 1;\n// b", "rust"), "kkk     n \ncccc");
+        assert_eq!(drawn("def a():", "Python"), "kkk     ");
+        for known in [
+            "bash",
+            "zsh",
+            "js",
+            "javascript",
+            "yaml",
+            "json",
+            "docker",
+            "ruby",
+            "c++",
+        ] {
+            assert!(color_code("a", known).is_some(), "{known}");
+        }
+        for unknown in ["", "text", "diff"] {
+            assert!(color_code("a", unknown).is_none(), "{unknown}");
+        }
     }
 
     #[test]

@@ -1,9 +1,12 @@
 //! Connections that can break: to a server with ssh, and to a pod with kubectl. When that happens,
 //! the command goes back to the prompt, and Return is enough to connect again.
+//!
+//! A conversation with Claude Code counts as one that never breaks. It only has to come back after a
+//! restart.
 
 use std::time::{Duration, Instant};
 
-use crate::{kube, ssh};
+use crate::{conversation, kube, ssh};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ending {
@@ -21,6 +24,8 @@ impl Ending {
         let program = command.split(' ').next().unwrap_or_default();
         if program.rsplit('/').next() == Some("ssh") {
             ssh::ending(screen)
+        } else if conversation::is_one(command) {
+            Ending::Normal
         } else {
             kube::ending(screen)
         }
@@ -169,6 +174,18 @@ mod tests {
 
     const LOST: &str = "Timeout, server web1 not responding.\n> ";
     const REFUSED: &str = "ssh: connect to host web1 port 22: No route to host\n> ";
+
+    #[test]
+    fn a_conversation_that_is_over_is_not_offered() {
+        let mut c = Connection::default();
+        let command = "claude --resume 85c9b8e3-5fa5-40e3-9c3d-65e7256fdc5a";
+        c.is_open(command.into());
+        assert_eq!(c.command().map(String::as_str), Some(command));
+        // It may have talked about such things.
+        c.is_over(|| "error: lost connection to pod\n> ".into());
+        assert_eq!(c.command(), None);
+        assert_eq!(c.take_prepared(), None);
+    }
 
     #[test]
     fn a_lost_connection_is_offered_until_it_is_back() {

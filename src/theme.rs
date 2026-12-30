@@ -80,6 +80,22 @@ impl Theme {
         }
     }
 
+    /// Behind what a search has found: all of it, and the one on display.
+    pub fn found(&self) -> (Rgb, Rgb) {
+        (self.bg.mix(self.ansi[3], 0.35), self.ansi[3])
+    }
+
+    /// Black or white, whichever is easier to read on a color.
+    pub fn text_on(c: Rgb) -> Rgb {
+        // How bright the eye takes it to be.
+        let bright = 0.299 * c.0 as f32 + 0.587 * c.1 as f32 + 0.114 * c.2 as f32;
+        if bright > 127.0 {
+            Rgb(0, 0, 0)
+        } else {
+            Rgb(255, 255, 255)
+        }
+    }
+
     /// The "faint" variant of a color.
     pub fn dim(&self, c: Rgb) -> Rgb {
         c.mix(self.bg, 0.4)
@@ -124,6 +140,15 @@ mod tests {
         assert_eq!(Theme::parse(&good[..good.len() - 7]), None);
         assert_eq!(Theme::parse(&good.replace("1f282e", "zzzzzz")), None);
         assert_eq!(Theme::parse(&format!("{good},000000")), None);
+    }
+
+    #[test]
+    fn text_can_be_read_on_every_color() {
+        let (black, white) = (Rgb(0, 0, 0), Rgb(255, 255, 255));
+        assert_eq!(Theme::text_on(Rgb(0xf5, 0xb8, 0x3f)), black);
+        assert_eq!(Theme::text_on(Rgb(0xff, 0xff, 0x00)), black);
+        assert_eq!(Theme::text_on(Rgb(0x80, 0x60, 0x00)), white);
+        assert_eq!(Theme::text_on(Rgb(0x00, 0x00, 0xff)), white);
     }
 
     #[test]

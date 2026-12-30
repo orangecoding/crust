@@ -19,7 +19,7 @@ use objc2_foundation::*;
 use objc2_metal::{MTLCommandBuffer, MTLDevice};
 use objc2_quartz_core::{CADisplayLink, CALayer};
 
-use crate::app::{app, try_app};
+use crate::app::{App, app, on_main, try_app};
 use crate::buffers::{Buffer, Buffers};
 use crate::click::{self, Next, Walk};
 use crate::font::FontSet;
@@ -123,12 +123,15 @@ define_class!(
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
             self.request_frame();
+            // Only after this it has the keyboard.
+            on_main(App::watch_password);
             true
         }
 
         #[unsafe(method(resignFirstResponder))]
         fn resign_first_responder(&self) -> bool {
             self.request_frame();
+            on_main(App::watch_password);
             true
         }
 
@@ -225,11 +228,7 @@ define_class!(
 
         #[unsafe(method(copy:))]
         fn copy(&self, _sender: Option<&AnyObject>) {
-            let Some(session) = app().active() else { return };
-            let text = session.term.lock().selection_to_string();
-            if let Some(text) = text.filter(|t| !t.is_empty()) {
-                set_pasteboard(&text);
-            }
+            self.copy_selection();
         }
 
         #[unsafe(method(paste:))]
@@ -659,6 +658,16 @@ impl TerminalView {
         (lines * line).clamp(0.0, hidden)
     }
 
+    pub fn copy_selection(&self) {
+        let Some(session) = app().active() else {
+            return;
+        };
+        let text = session.term.lock().selection_to_string();
+        if let Some(text) = text.filter(|t| !t.is_empty()) {
+            set_pasteboard(&text);
+        }
+    }
+
     /// Schedules a redraw for the next screen refresh. Several calls in between count as one.
     pub fn request_frame(&self) {
         self.ivars().needs_frame.set(true);
@@ -712,7 +721,7 @@ impl TerminalView {
     }
 
     /// Hands the current state of the terminal to the GPU, short of the final go.
-    fn has_keyboard(&self) -> bool {
+    pub fn has_keyboard(&self) -> bool {
         let Some(window) = self.window().filter(|w| w.isKeyWindow()) else {
             return false;
         };
@@ -729,6 +738,7 @@ impl TerminalView {
         let marked = iv.marked.borrow();
         let (scale, size) = (self.scale(), self.bounds().size);
         let pixels = |length: f64| (length * scale).round().max(1.0) as usize;
+        let found;
         let mut look = Look {
             theme: &settings.theme,
             opacity: settings.opacity,
@@ -736,6 +746,7 @@ impl TerminalView {
             marked: &marked,
             padding: ((PADDING.0 * scale) as f32, (PADDING.1 * scale) as f32),
             link: None,
+            found: &[],
             color_code: settings.color_code,
         };
         let mut renderer = iv.renderer.borrow_mut();
@@ -750,6 +761,8 @@ impl TerminalView {
                 .as_ref()
                 .filter(|l| look.focused && l.is_current(&term));
             look.link = link.map(|l| (l.start, l.end));
+            found = app.search_line().visible(&term);
+            look.found = &found;
             renderer.prepare(&term, &look);
         }
         if look.link.is_none() && iv.hover.borrow().is_some() {

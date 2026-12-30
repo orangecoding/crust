@@ -29,8 +29,10 @@ use crate::archive::{self, Archive};
 use crate::click::Program;
 use crate::connection::Connection;
 use crate::context::{self, Source};
+use crate::conversation;
 use crate::kube;
 use crate::links::{self, Link};
+use crate::search::{self, Count, Needle, Step};
 use crate::signals::{Requests, Scanner, Signal};
 use crate::ssh;
 use crate::syntax::nano_title;
@@ -292,6 +294,30 @@ impl Session {
         term.selection = Some(selection);
     }
 
+    /// Goes to a match, which is selected then, and counts all there are.
+    pub fn find(&self, needle: &mut Needle, step: Step) -> Count {
+        let term = &mut *self.term.lock();
+        self.archive.borrow_mut().unpack(term, usize::MAX);
+        let all = needle.all(term);
+        let selected = term.selection.as_ref().and_then(|s| s.to_range(term));
+        let at = search::go(&all, selected.map(|s| (s.start, s.end)), step);
+        if step != Step::Nowhere {
+            term.selection = at.map(|i| {
+                let (start, end) = all[i];
+                let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+                selection.update(end, Side::Right);
+                selection
+            });
+            if let Some(i) = at {
+                bring_into_view(term, all[i].0.line);
+            }
+        }
+        Count {
+            at: at.map(|i| all.len() - i),
+            all: all.len(),
+        }
+    }
+
     /// The pod at a cell. In a long list, the command that has printed it is far up.
     pub fn pod_at(&self, at: Point) -> Option<Link> {
         let term = &mut *self.term.lock();
@@ -379,12 +405,37 @@ impl Session {
         let Call {
             arguments,
             kubeconfig,
+            ..
         } = process_arguments(pid)?;
         if is_kubectl {
             kube::again(&arguments, kubeconfig.flatten().as_deref())
         } else {
             Some(ssh::command(&arguments))
         }
+    }
+
+    /// The command that goes on with the conversation with Claude Code in this tab, if there is one.
+    /// `usual` is where it keeps its things unless somebody has told it otherwise.
+    fn conversation_in(&self, usual: &Path) -> Option<String> {
+        let leader = self.foreground().filter(|pid| *pid != self.shell)?;
+        let directory = self.shell_directory()?;
+        // Some ways to install it put a program around it that stays.
+        process_group(leader).into_iter().find_map(|pid| {
+            let program = conversation::Program {
+                pid,
+                started: process_start(pid)?,
+                directory: &directory,
+            };
+            conversation::again(&program, usual, false).or_else(|| {
+                let folder = process_arguments(pid)?.claude_folder?;
+                conversation::again(&program, Path::new(&folder), true)
+            })
+        })
+    }
+
+    fn conversation(&self) -> Option<String> {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        self.conversation_in(&home.join(".claude"))
     }
 
     /// Learns from the running program which clusters kubectl would use here. The shell itself
@@ -479,7 +530,7 @@ impl Session {
         if self.typed.get() == Typed::Line && !self.is_shell_alone() {
             self.typed.set(Typed::Nothing);
         }
-        if let Some(command) = self.connected() {
+        if let Some(command) = self.connected().or_else(|| self.conversation()) {
             self.connection.borrow_mut().is_open(command);
         } else if over || overdue && at_prompt() {
             self.connection.borrow_mut().is_over(|| self.last_lines());
@@ -531,14 +582,21 @@ impl Session {
 
     /// Whether what is typed now is a password.
     pub fn asks_for_password(&self) -> bool {
-        if self.running().is_none() {
-            return false;
-        }
+        self.running().is_some()
+            && (self.has_no_echo() || context::is_password_prompt(&self.cursor_line()))
+    }
+
+    /// Whether nobody should read along: a password, or something else a script keeps off the screen.
+    pub fn hides_typing(&self) -> bool {
+        self.has_no_echo() || self.asks_for_password()
+    }
+
+    /// Whether somebody waits for a whole line that is not shown. The shell shows its line itself.
+    fn has_no_echo(&self) -> bool {
         let mut settings: libc::termios = unsafe { mem::zeroed() };
         let known = unsafe { libc::tcgetattr(self.pty.as_raw_fd(), &mut settings) } == 0;
         let lines = settings.c_lflag & libc::ICANON != 0;
         known && lines && settings.c_lflag & libc::ECHO == 0
-            || context::is_password_prompt(&self.cursor_line())
     }
 
     /// What a question to the assistant is most likely about: the selection, else the last command
@@ -776,6 +834,20 @@ impl OnResize for SlimPty {
     }
 }
 
+/// Scrolls until a line is in the middle, unless it can be read where it is. The line with the
+/// search covers a few rows at the bottom, or pushes as many out at the top.
+fn bring_into_view<T: EventListener>(term: &mut Term<T>, line: Line) {
+    const COVERED: i32 = 4;
+    let rows = term.screen_lines() as i32;
+    let offset = term.grid().display_offset() as i32;
+    let edge = COVERED.min(rows / 2);
+    let below = if offset == 0 { 0 } else { edge };
+    if !(edge..rows - below).contains(&(line.0 + offset)) {
+        let wanted = (rows / 2 - line.0).clamp(0, term.history_size() as i32);
+        term.scroll_display(Scroll::Delta(wanted - offset));
+    }
+}
+
 fn config(kitty_keyboard: bool) -> Config {
     Config {
         scrolling_history: SCROLLBACK,
@@ -865,6 +937,8 @@ struct Call {
     /// The value of `KUBECONFIG`, if it has one. Nothing at all if macOS keeps that secret, which
     /// it does for its own programs.
     kubeconfig: Option<Option<String>>,
+    /// The folder of Claude Code, if somebody has chosen one.
+    claude_folder: Option<String>,
 }
 
 fn process_arguments(pid: i32) -> Option<Call> {
@@ -886,7 +960,7 @@ fn process_arguments(pid: i32) -> Option<Call> {
 }
 
 /// The system answers with the number of arguments, the path of the program, some zeros and then
-/// the arguments. Behind them is the environment, of which only one variable is anybody's business.
+/// the arguments. Behind them is the environment, of which only two variables are anybody's business.
 fn read_arguments(answer: &[u8]) -> Option<Call> {
     let (count, rest) = answer.split_first_chunk()?;
     let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
@@ -895,15 +969,29 @@ fn read_arguments(answer: &[u8]) -> Option<Call> {
     let text = |a: &[u8]| String::from_utf8_lossy(a).into_owned();
     let mut all = rest[start..].split(|b| *b == 0);
     let arguments: Vec<String> = all.by_ref().take(count).map(text).collect();
-    let mut environment = all.take_while(|v| !v.is_empty()).peekable();
-    let kubeconfig = environment.peek().is_some().then(|| {
-        let value = environment.find_map(|v| v.strip_prefix(b"KUBECONFIG="));
+    let environment: Vec<&[u8]> = all.take_while(|v| !v.is_empty()).collect();
+    let value = |name: &str| {
+        let mut all = environment.iter().copied();
+        let value = all.find_map(|v| v.strip_prefix(name.as_bytes())?.strip_prefix(b"="));
         value.filter(|v| !v.is_empty()).map(text)
-    });
-    (arguments.len() == count).then_some(Call {
+    };
+    (arguments.len() == count).then(|| Call {
         arguments,
-        kubeconfig,
+        kubeconfig: (!environment.is_empty()).then(|| value("KUBECONFIG")),
+        claude_folder: value(conversation::FOLDER),
     })
+}
+
+/// When a program was started, in seconds since 1970.
+fn process_start(pid: i32) -> Option<f64> {
+    unsafe {
+        let mut info: libc::proc_bsdinfo = mem::zeroed();
+        let size = mem::size_of_val(&info) as i32;
+        let out = (&raw mut info).cast::<c_void>();
+        let got = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, out, size);
+        let rest = info.pbi_start_tvusec as f64 / 1_000_000.0;
+        (got == size).then_some(info.pbi_start_tvsec as f64 + rest)
+    }
 }
 
 fn process_directory(pid: i32) -> Option<PathBuf> {
@@ -1096,7 +1184,47 @@ mod tests {
         let set = b"\x01\0\0\0/bin/x\0\0x\0A=1\0KUBECONFIG=/a:/b\0B=2\0\0";
         let set = read_arguments(set).unwrap();
         assert_eq!(set.kubeconfig, Some(Some("/a:/b".into())));
+        assert_eq!(set.claude_folder, None);
+        let both = b"\x01\0\0\0/bin/x\0\0x\0CLAUDE_CONFIG_DIR=/work\0KUBECONFIG=/a\0\0";
+        let both = read_arguments(both).unwrap();
+        assert_eq!(both.kubeconfig, Some(Some("/a".into())));
+        assert_eq!(both.claude_folder, Some("/work".into()));
         assert!(read_arguments(b"\x03\0\0\0/bin/x\0\0x").is_none());
+    }
+
+    #[test]
+    fn knows_the_conversation_in_the_tab() {
+        let folder = std::env::temp_dir().join(format!("crust-talks-{}", std::process::id()));
+        let project = folder.join("projects/-usr");
+        std::fs::create_dir_all(folder.join("sessions")).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        // Shells with a prompt give every program a process group.
+        let (s, _rx) = sh("PS1='> ' ENV= exec sh -i");
+        wait("a prompt", || {
+            screen(&s).trim_end().ends_with('>') && s.takes_commands()
+        });
+        assert_eq!(s.conversation_in(&folder), None, "only the shell");
+        s.write(&b"sleep 20\r"[..]);
+        wait("a program", || s.running().as_deref() == Some("sleep"));
+        assert_eq!(s.conversation_in(&folder), None, "without a note");
+
+        let pid = s.foreground().unwrap();
+        let started = process_start(pid).unwrap();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs_f64();
+        assert!(
+            (0.0..60.0).contains(&(now - started)),
+            "{started} is not {now}"
+        );
+        let id = "85c9b8e3-5fa5-40e3-9c3d-65e7256fdc5a";
+        let note = format!(
+            r#"{{"sessionId":"{id}","cwd":"/usr","startedAt":{},"kind":"interactive"}}"#,
+            started * 1000.0 + 900.0
+        );
+        std::fs::write(folder.join(format!("sessions/{pid}.json")), note).unwrap();
+        std::fs::write(project.join(format!("{id}.jsonl")), "").unwrap();
+        let command = s.conversation_in(&folder);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(command, Some(format!("claude --resume {id}")));
     }
 
     #[test]
@@ -1271,6 +1399,7 @@ mod tests {
         let (s, _events) =
             sh("echo go; read a; stty -echo; read b; stty echo; printf 'Password: '; read c");
         wait("start", || screen(&s).contains("go"));
+        assert!(!s.hides_typing());
         s.write(&b"a\r"[..]);
         // The shell in the test is one, and those do not ask for passwords.
         let hidden = || {
@@ -1280,8 +1409,12 @@ mod tests {
         };
         wait("no echo", hidden);
         assert!(!s.asks_for_password());
+        assert!(s.hides_typing(), "but this one does now");
+        s.write(&b"b\r"[..]);
+        wait("the last question", || screen(&s).contains("Password:"));
+        assert!(!s.hides_typing(), "everybody can see it");
         let (s, _events) = sh("exec python3 -c 'import getpass; getpass.getpass()'");
-        wait("getpass", || s.asks_for_password());
+        wait("getpass", || s.asks_for_password() && s.hides_typing());
     }
 
     #[test]
@@ -1387,6 +1520,63 @@ mod tests {
         s.clear_scrollback();
         s.scroll(Scroll::Top);
         assert_eq!(s.term.lock().history_size(), 0);
+    }
+
+    fn found(s: &Session) -> Option<(String, i32)> {
+        let term = s.term.lock();
+        let range = term.selection.as_ref()?.to_range(&term)?;
+        let row = range.start.line.0 + term.grid().display_offset() as i32;
+        Some((term.bounds_to_string(range.start, range.end), row))
+    }
+
+    #[test]
+    fn finds_text_in_packed_lines() {
+        let (s, _rx) = sh("seq -f 'line %g.' 3000; exec cat");
+        wait("all lines", || screen(&s).contains("line 3000."));
+        s.trim();
+        assert!(s.term.lock().history_size() < 1500);
+
+        let bottom = Point::new(Line(4), Column(39));
+        let mut needle = Needle::new("7.").unwrap();
+        let count = |at, all| Count { at: Some(at), all };
+        assert_eq!(s.find(&mut needle, Step::From(bottom)), count(1, 300));
+        assert_eq!(found(&s), Some(("7.".into(), 2)), "in the middle");
+
+        assert_eq!(s.find(&mut needle, Step::Down), count(300, 300));
+        assert_eq!(found(&s), Some(("7.".into(), 2)), "far up as well");
+        assert_eq!(s.find(&mut needle, Step::Down), count(299, 300));
+        assert_eq!(s.find(&mut needle, Step::Up), count(300, 300));
+        assert_eq!(s.find(&mut needle, Step::Up), count(1, 300));
+        assert_eq!(s.find(&mut needle, Step::Up), count(2, 300));
+    }
+
+    #[test]
+    fn a_match_stays_selected_while_output_comes_in() {
+        let (s, _rx) = sh("echo needle one; echo needle two; read x; echo needle three; exec cat");
+        wait("two of them", || screen(&s).contains("needle two"));
+        let mut needle = Needle::new("needle").unwrap();
+        let bottom = Point::new(Line(4), Column(39));
+        s.find(&mut needle, Step::From(bottom));
+        let old = s.find(&mut needle, Step::Up);
+        assert_eq!((old.at, old.all), (Some(2), 2));
+        s.write(&b"\r"[..]);
+        wait("one more", || screen(&s).contains("needle three"));
+        let new = s.find(&mut needle, Step::Nowhere);
+        assert_eq!((new.at, new.all), (Some(3), 3));
+    }
+
+    #[test]
+    fn without_a_match_nothing_is_selected() {
+        let (s, _rx) = sh("echo some text; exec cat");
+        wait("the text", || screen(&s).contains("some text"));
+        let bottom = Point::new(Line(4), Column(39));
+        s.find(&mut Needle::new("text").unwrap(), Step::From(bottom));
+        assert_eq!(found(&s).unwrap().0, "text");
+        // Looking at how many there are changes nothing.
+        s.find(&mut Needle::new("texts").unwrap(), Step::Nowhere);
+        assert!(found(&s).is_some());
+        let none = s.find(&mut Needle::new("texts").unwrap(), Step::From(bottom));
+        assert_eq!((none, found(&s)), (Count::default(), None));
     }
 
     #[test]

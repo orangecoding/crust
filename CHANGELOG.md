@@ -2,6 +2,14 @@
 
 What is new in Crust, latest version first. The downloads are on the [releases page](https://github.com/orangecoding/crust/releases).
 
+## 2.4.0 (2026-12-30)
+
+### New
+
+- Search with Cmd+F, through everything the tab still has. The matches in view are marked and counted, Return goes up and Shift+Return down. Cmd+G and Cmd+Shift+G do the same without the line. Capital letters only matter if you type one.
+- Conversations with Claude Code survive a restart. The tab comes back with `claude --resume` and the right number at the prompt, and Return goes on with it. It is the same for a tab you bring back with Cmd+Shift+T.
+- While a program asks for a password, no other program can read along on the keyboard. Crust uses the secure input of macOS for that, only for those few seconds and only while the terminal has the keyboard.
+
 ## 2.3.1 (2026-12-30)
 
 ### Fixed

@@ -53,6 +53,8 @@ pub struct Look<'a> {
     pub padding: (f32, f32),
     /// First and last cell of the link under the pointer.
     pub link: Option<(Point, Point)>,
+    /// First and last cells of what a search has found, from top to bottom.
+    pub found: &'a [(Point, Point)],
     /// Whether code in nano gets colors.
     pub color_code: bool,
 }
@@ -299,6 +301,7 @@ impl Renderer {
         let cursor = content.cursor;
         let cursor_row = cursor.point.line.0 + offset;
         let code = look.color_code.then(|| Page::new(term)).flatten();
+        let (found, chosen) = theme.found();
 
         for item in content.display_iter {
             let cell: &Cell = item.cell;
@@ -332,11 +335,19 @@ impl Renderer {
                 bg = Some(fg);
                 fg = back;
             }
-            if content
+            let is_selected = content
                 .selection
-                .is_some_and(|s| s.contains_cell(&item, cursor.point, cursor.shape))
-            {
-                bg = Some(theme.selection);
+                .is_some_and(|s| s.contains_cell(&item, cursor.point, cursor.shape));
+            let next = look.found.partition_point(|(_, end)| *end < item.point);
+            let is_found = look.found.get(next).is_some_and(|f| f.0 <= item.point);
+            match (is_found, is_selected) {
+                (true, true) => {
+                    bg = Some(chosen);
+                    fg = Theme::text_on(chosen);
+                }
+                (true, false) => bg = Some(found),
+                (false, true) => bg = Some(theme.selection),
+                (false, false) => {}
             }
 
             let on_cursor = item.point == cursor.point && look.marked.is_empty();

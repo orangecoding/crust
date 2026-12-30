@@ -21,7 +21,7 @@ Crust is a small terminal for macOS, written in Rust and drawn with Metal. I wan
 
 One key shows the window from anywhere and hides it again. Another one asks Claude Code or Codex about what is on the screen, and the answer comes with a command you can run. Below your tabs sits a status bar with the load of the machine and the state of the git repository you are in. If a long build is done or Claude Code waits for an answer while you are in another app, Crust tells you.
 
-Split panes, search, profiles and tmux integration are missing on purpose. If you need those, stay with iTerm2, it is very good at them.
+Split panes, profiles and tmux integration are missing on purpose. If you need those, stay with iTerm2, it is very good at them.
 
 ## Ask the terminal
 
@@ -108,9 +108,15 @@ If you only ever use the hotkey, you can switch off the Dock icon in the setting
 
 ## Tabs
 
-Drag a tab to put it somewhere else, and double click it to give it a name. The name stays until you clear it. If you close a tab too early, Cmd+Shift+T brings it back with its name, its folder and its place. The programs in it are gone, though.
+Drag a tab to put it somewhere else, and double click it to give it a name. The name stays until you clear it. If you close a tab too early, Cmd+Shift+T brings it back with its name, its folder and its place. The programs in it are gone, though, except for what waits at the prompt: a [connection](#servers) or a conversation with [Claude Code](#claude-code).
 
 With several tabs there is hardly any free space left in their row. To move the window, drag a tab up or down, or take the status bar.
+
+### Search
+
+Cmd+F opens a line below the terminal. Type, and the last place where the text appears is selected. All the others in view are marked too, and the line counts them. Return goes further up and Shift+Return back down, or take the arrow keys. Esc closes the line and leaves the match selected. Cmd+G and Cmd+Shift+G go on without the line.
+
+It goes through everything the tab still has, which is up to 10,000 lines. Capital letters only matter if you type one.
 
 ### Servers
 
@@ -119,6 +125,10 @@ A tab that is connected over SSH knows where it is. Cmd+T opens the next tab on 
 If a connection breaks, because the train went into a tunnel or the server restarts, Crust puts the same `ssh` command back at the prompt. Press Return and you are there again, or just type something else. After a normal `exit` nothing happens. Reopened tabs, and the ones that come back after a restart, wait for that Return as well.
 
 This is about the `ssh` you type yourself. A script that calls it, or mosh, is not recognized.
+
+### Passwords
+
+While a program in the tab asks for a password, no other program on your Mac can read along on the keyboard. macOS calls that secure input, and Crust switches it on and off by itself. It is only on while the terminal has the keyboard, so a text expander or the like stops working for exactly those few seconds.
 
 ### Web servers
 
@@ -184,7 +194,9 @@ You can switch off the part in the status bar in the settings, and the list with
 
 ## Claude Code
 
-Cmd+K asks it about what is in the terminal, see [above](#ask-the-terminal). Two more things work without any setup. Shift+Return starts a new line in Claude Code (and in every other program that knows the kitty keyboard protocol), and Crust hears from Claude Code when it needs you, see above.
+Cmd+K asks it about what is in the terminal, see [above](#ask-the-terminal). A few more things work without any setup. Shift+Return starts a new line in Claude Code (and in every other program that knows the kitty keyboard protocol), and Crust hears from Claude Code when it needs you, see above.
+
+A conversation survives a restart of Crust. The tab comes back in its folder with `claude --resume` and the right number at the prompt, and Return goes on with it. The same happens if you close the tab too early and bring it back with Cmd+Shift+T. Once you have left Claude Code yourself, nothing is offered. Crust learns the number from the notes Claude Code keeps in `~/.claude` about what is running. Anthropic does not document them, so if they change one day, the tab comes back with an empty prompt, as it did before. This works on your own Mac, not over SSH, and not with Codex.
 
 Then there is the pair of bars at the right end of the status bar: how much of your 5-hour limit and of your weekly limit is used. They turn yellow at 70 % and red at 90 %. Point at them to see when each limit starts over.
 
@@ -259,7 +271,7 @@ Drag files or folders from the Finder into the window and their paths appear at 
 
 Crust starts when you log in and waits in the background until you press the hotkey. Without a hotkey it opens its window right away, because there would be no other way to get to it.
 
-The tabs come back with their names and in the folders they were in, also after a crash. The programs in them do not, and neither does the old output. A folder that no longer exists becomes your home folder. If you close the last tab yourself, the next start is a fresh one.
+The tabs come back with their names and in the folders they were in, also after a crash. The programs in them do not, and neither does the old output. (Connections and conversations with [Claude Code](#claude-code) are one Return away, though.) A folder that no longer exists becomes your home folder. If you close the last tab yourself, the next start is a fresh one.
 
 Both can be switched off in the settings. If you remove Crust from the login items in System Settings, it stays removed.
 
@@ -283,6 +295,8 @@ For this it asks GitHub for the address of the latest release and, if that is a 
 | Shift+Return | new line, in programs that support it |
 | Cmd+Backspace | delete the line |
 | Cmd+click | open a link or file, or the menu of a pod |
+| Cmd+F | search in the tab |
+| Cmd+G, Cmd+Shift+G | next match further up, further down |
 | Cmd+K | ask Claude Code or Codex |
 | Cmd+H | talk to Home Assistant, once it is set up |
 | Cmd+N | begin a new conversation, while one of these two lines is open |
@@ -298,7 +312,7 @@ If a program is still running in a tab, Crust asks before it closes the tab. You
 ## Good to know
 
 - Blur and the zoom in the fade use private macOS calls, since there are no public ones. Should Apple remove them, the window is just transparent and only fades.
-- Every tab keeps 10,000 lines. Everything more than about a hundred lines above the screen is compressed after a second, so a full tab only adds about 2 MB. Scroll up and it comes back piece by piece. At the very top that is around 35 MB, until you return to the bottom.
+- Every tab keeps 10,000 lines. Everything more than about a hundred lines above the screen is compressed after a second, so a full tab only adds about 2 MB. Scroll up and it comes back piece by piece. At the very top that is around 35 MB, until you return to the bottom. A search needs all of it at once.
 - The picture of the window is the largest single piece of memory, so a bigger window needs more. It is given back while the window is hidden, which leaves about 16 MB.
 - The black hole needs about 30 MB and the explosion about 50 MB while they play, and nothing afterwards.
 - Opening the settings costs about 8 MB, which macOS keeps until you quit. The line for Home Assistant costs about 4 MB in the same way, from the first time you open it.

@@ -510,7 +510,7 @@ pub fn text(object: &AnyObject, name: &str) -> Option<String> {
     Some(text.to_string())
 }
 
-fn number(object: &AnyObject, name: &str) -> Option<f64> {
+pub fn number(object: &AnyObject, name: &str) -> Option<f64> {
     let number = member(object, name)?.downcast::<NSNumber>().ok()?;
     Some(number.doubleValue())
 }

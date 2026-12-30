@@ -34,6 +34,8 @@ use crate::podview::PodView;
 use crate::ports;
 use crate::profile;
 use crate::renderer;
+use crate::searchline::{self, SearchLine};
+use crate::secure::SecureInput;
 use crate::session::{self, GridSize, News, Session};
 use crate::settings::{Page, SettingsWindow};
 use crate::signals::{self, Signal, State};
@@ -93,6 +95,8 @@ pub struct App {
     home_line: Retained<HomeLine>,
     /// The pods of the cluster in the status bar, also there.
     pods: Retained<PodView>,
+    /// And there as well.
+    search_line: Retained<SearchLine>,
     /// Above everything else.
     tour: Retained<TourView>,
     /// The token for Home Assistant.
@@ -118,6 +122,8 @@ pub struct App {
     limits_answer: Cell<limits::Answer>,
     /// The user is writing a command. What the shell prints meanwhile is only its echo.
     typing: Cell<bool>,
+    /// On while the user types a password here.
+    secure_input: SecureInput,
     /// Started by the system at login, and not used since.
     in_background: Cell<bool>,
     /// A second look at the running commands is on its way.
@@ -261,6 +267,7 @@ impl App {
             ask_line: AskLine::new(mtm),
             home_line: HomeLine::new(mtm),
             pods: PodView::new(mtm),
+            search_line: SearchLine::new(mtm),
             tour: TourView::new(mtm),
             // Every program that contains this has its own, also the test.
             vault: Vault::new(&format!(
@@ -289,6 +296,7 @@ impl App {
             limits: RefCell::default(),
             limits_answer: Cell::default(),
             typing: Cell::new(false),
+            secure_input: SecureInput::default(),
             in_background: Cell::new(false),
             look_again: Cell::new(false),
             prefs,
@@ -326,6 +334,7 @@ impl App {
             &app.status_bar,
             &app.ask_line,
             &app.home_line,
+            &app.search_line,
             &app.pods,
             &app.tour,
         ] {
@@ -390,7 +399,12 @@ impl App {
         for part in [&*self.view as &NSView, &self.frame] {
             part.setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewHeightSizable);
         }
-        let lines = [&*self.ask_line as &NSView, &self.home_line, &self.pods];
+        let lines = [
+            &*self.ask_line as &NSView,
+            &self.home_line,
+            &self.pods,
+            &self.search_line,
+        ];
         for line in lines {
             line.setAutoresizingMask(stretch | NSAutoresizingMaskOptions::ViewMaxYMargin);
         }
@@ -400,7 +414,8 @@ impl App {
         let most = ((h - top - bottom) * 0.6).floor();
         let ask = self.ask_line.arrange(w, most)
             + self.home_line.arrange(w, most)
-            + self.pods.arrange(w, most);
+            + self.pods.arrange(w, most)
+            + self.search_line.arrange(w);
         self.tab_bar.setFrame(rect(0.0, h - top, w, top));
         self.status_bar
             .setFrame(rect(0.0, 0.0, w, statusbar::HEIGHT));
@@ -448,6 +463,10 @@ impl App {
         &self.pods
     }
 
+    pub fn search_line(&self) -> &SearchLine {
+        &self.search_line
+    }
+
     pub fn tour(&self) -> &TourView {
         &self.tour
     }
@@ -471,6 +490,9 @@ impl App {
             sel!(previousTab:),
             sel!(selectTab:),
             sel!(clearBuffer:),
+            sel!(find:),
+            sel!(findNext:),
+            sel!(findPrevious:),
         ];
         // This one can also be about another window.
         let closes_tab = action == sel!(closeTab:) && self.window.isKeyWindow();
@@ -487,6 +509,19 @@ impl App {
             self.ask_line.close();
         }
         self.home_line.close();
+        self.search_line.close();
+    }
+
+    /// Opens the line that searches, or goes to another match.
+    fn search(&self, act: Option<searchline::Act>) {
+        if !self.is_shown() {
+            self.show();
+        }
+        self.window.makeKeyWindow();
+        match act {
+            Some(act) => self.search_line.walk(act),
+            None => self.search_line.open(),
+        }
     }
 
     pub fn vault(&self) -> &Vault {
@@ -1226,8 +1261,9 @@ impl App {
         let now = self.active();
         let is_same = before.as_ref().map(|s| s.id) == now.as_ref().map(|s| s.id);
         if !is_same {
-            // Another tab can be about another cluster.
+            // Another tab can be about another cluster, and has printed something else.
             self.pods.close();
+            self.search_line.close();
             if let Some(s) = before {
                 s.focus_changed(false);
             }
@@ -1245,6 +1281,7 @@ impl App {
         self.ask_line.selected();
         self.home_line.update();
         self.home_line.selected();
+        self.watch_password();
         self.view.request_frame();
         self.update_labels();
     }
@@ -1283,6 +1320,7 @@ impl App {
         self.home_line.leave();
         if i == self.active.get() {
             self.pods.close();
+            self.search_line.close();
         }
         let removed = self.tabs.borrow_mut().remove(i);
         self.ask_line.forget(id);
@@ -1357,6 +1395,9 @@ impl App {
     fn output(&self, id: u64) {
         if self.active().is_some_and(|s| s.id == id) {
             self.view.request_frame();
+            self.search_line.output();
+            // What asks for a password shows that only after it has switched the echo off.
+            self.watch_password();
         }
         self.view.trim_later();
         // A command may have changed the directory or started a program. Looking a moment later
@@ -1373,9 +1414,21 @@ impl App {
                     }
                     app.watch_commands();
                     app.update_labels();
+                    app.watch_password();
                 }
             });
         }
+    }
+
+    /// Nobody else reads along on the keyboard as long as a password is typed into the terminal.
+    pub fn watch_password(&self) {
+        let session = self.active().filter(|_| self.view.has_keyboard());
+        let hides = session.is_some_and(|s| s.hides_typing());
+        self.secure_input.set(hides);
+    }
+
+    pub fn has_secure_input(&self) -> bool {
+        self.secure_input.is_on()
     }
 
     // Calling the user
@@ -1564,6 +1617,13 @@ impl App {
                 session.entered();
                 self.ask_line.entered(&session);
             }
+            // Not everything prints something after a password.
+            let soon = dispatch2::DispatchTime::NOW.time(150_000_000);
+            let _ = DispatchQueue::main().after(soon, || {
+                if let Some(app) = try_app() {
+                    app.watch_password();
+                }
+            });
         }
     }
 
@@ -1920,6 +1980,11 @@ impl App {
         if let Some(session) = self.active() {
             session.focus_changed(focused);
         }
+        // Whoever has the keyboard now may need what this keeps away from them.
+        match focused {
+            true => self.watch_password(),
+            false => self.secure_input.set(false),
+        }
         self.view.request_frame();
     }
 }
@@ -2143,6 +2208,7 @@ define_class!(
             app.window.makeKeyWindow();
             app.home_line.close();
             app.pods.close();
+            app.search_line.close();
             app.ask_line.toggle();
         }
 
@@ -2157,7 +2223,23 @@ define_class!(
                 app.ask_line.close();
             }
             app.pods.close();
+            app.search_line.close();
             app.home_line.toggle();
+        }
+
+        #[unsafe(method(find:))]
+        fn find(&self, _: Option<&AnyObject>) {
+            app().search(None);
+        }
+
+        #[unsafe(method(findNext:))]
+        fn find_next(&self, _: Option<&AnyObject>) {
+            app().search(Some(searchline::Act::Up));
+        }
+
+        #[unsafe(method(findPrevious:))]
+        fn find_previous(&self, _: Option<&AnyObject>) {
+            app().search(Some(searchline::Act::Down));
         }
 
         #[unsafe(method(showNews:))]
@@ -2349,6 +2431,10 @@ fn build_menu(mtm: MainThreadMarker) -> MenuItems {
             item("Copy", sel!(copy:), "c"),
             item("Paste", sel!(paste:), "v"),
             item("Select All", sel!(selectAll:), "a"),
+            line(),
+            item("Find…", sel!(find:), "f"),
+            item("Find Next", sel!(findNext:), "g"),
+            with_shift("Find Previous", sel!(findPrevious:), "G"),
             line(),
             clear.clone(),
         ],

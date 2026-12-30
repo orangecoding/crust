@@ -227,6 +227,7 @@ impl TourView {
         self.ivars().is_aside.set(false);
         if !self.is_open() {
             let app = app();
+            app.search_line().close();
             self.ivars().returns_to.set([
                 app.ask_line().has_focus(),
                 app.home_line().has_focus(),

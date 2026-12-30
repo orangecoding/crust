@@ -19,6 +19,7 @@ struct Screen {
     pixels: Vec<u8>,
     width: usize,
     link: Option<(Point, Point)>,
+    found: Vec<(Point, Point)>,
     color_code: bool,
 }
 
@@ -35,6 +36,7 @@ impl Screen {
             pixels: Vec::new(),
             width: 0,
             link: None,
+            found: Vec::new(),
             color_code: true,
         }
     }
@@ -51,6 +53,7 @@ impl Screen {
             marked,
             padding: (PAD as f32, PAD as f32),
             link: self.link,
+            found: &self.found,
             color_code: self.color_code,
         };
         let (cw, ch) = (
@@ -167,6 +170,25 @@ fn selection_and_scrollback() {
         .scroll_display(alacritty_terminal::grid::Scroll::Delta(1));
     s.draw(0.75, true, "");
     assert!(!s.has(0, 2, Theme::GLAS.ansi[1]), "scrolled out of view");
+}
+
+#[test]
+fn what_was_found_stands_out() {
+    let mut s = Screen::new(12, 3);
+    s.feed("\x1b[?25lfound \x1b[41mfound\x1b[0m\r\n\r\nfo");
+    let at = |line, column| Point::new(Line(line), Column(column));
+    s.found = vec![(at(0, 0), at(0, 4)), (at(0, 6), at(0, 10))];
+    let mut selection = Selection::new(SelectionType::Simple, at(0, 6), Side::Left);
+    selection.update(at(0, 10), Side::Right);
+    s.term.selection = Some(selection);
+    s.draw(0.5, true, "");
+    let (other, chosen) = Theme::GLAS.found();
+    assert_ne!(other, chosen);
+    assert!(s.has(0, 0, other) && s.has(4, 0, other));
+    assert!(!s.has(5, 0, other) && !s.has(5, 0, chosen));
+    assert!(s.has(6, 0, chosen) && s.has(10, 0, chosen));
+    assert!(!s.has(6, 0, Theme::GLAS.selection));
+    assert!(!s.has(0, 2, other), "it goes by the place");
 }
 
 #[test]

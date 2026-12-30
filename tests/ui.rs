@@ -21,6 +21,7 @@ use crust::config::Animation;
 use crust::home::{Failure, State};
 use crust::hotkey::Hotkey;
 use crust::limits::Assistant;
+use crust::search::Count;
 use crust::settings::Page;
 use crust::syntax::Kind;
 use crust::talk::{Notice, Phase};
@@ -42,6 +43,8 @@ const ESCAPE: u16 = 53;
 const TAB: u16 = 48;
 const LEFT: u16 = 123;
 const RIGHT: u16 = 124;
+const F: u16 = 3;
+const G: u16 = 5;
 const H: u16 = 4;
 const C: u16 = 8;
 const K: u16 = 40;
@@ -56,6 +59,7 @@ fn main() {
     match name.file_name().and_then(|n| n.to_str()) {
         Some("ssh") => return pretend_to_be_ssh(&arguments.next_back().unwrap()),
         Some("kubectl") => return pretend_to_be_kubectl(arguments.collect()),
+        Some("claude-code") => return pretend_to_talk(),
         _ => {}
     }
     let Some(folder) = std::env::var_os("CRUST_UI_TEST").map(PathBuf::from) else {
@@ -78,7 +82,7 @@ fn main() {
     for program in [&claude, &codex] {
         std::fs::set_permissions(program, PermissionsExt::from_mode(0o755)).unwrap();
     }
-    for name in ["ssh", "kubectl"] {
+    for name in ["ssh", "kubectl", "claude-code"] {
         std::fs::copy(std::env::current_exe().unwrap(), zsh.join(name)).unwrap();
     }
     for (name, namespace) in [("staging", "shop"), ("eu-prod", "payments")] {
@@ -187,6 +191,33 @@ fn pretend_to_be_ssh(server: &str) {
         }
     }
     println!("Connection to {server} closed.");
+}
+
+const TALK: &str = "85c9b8e3-5fa5-40e3-9c3d-65e7256fdc5a";
+
+/// And for Claude Code, while somebody talks to it. The script of that name only answers. This one
+/// leaves the notes behind from which others learn about a conversation.
+fn pretend_to_talk() {
+    let folder = PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").unwrap());
+    let here = std::env::current_dir().unwrap().display().to_string();
+    let project = folder.join("projects").join(here.replace('/', "-"));
+    let note = folder.join(format!("sessions/{}.json", std::process::id()));
+    std::fs::create_dir_all(folder.join("sessions")).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+    let text = format!(
+        r#"{{"sessionId":"{TALK}","cwd":"{here}","startedAt":{now},"kind":"interactive"}}"#
+    );
+    std::fs::write(&note, text).unwrap();
+    println!("what can I do for you?");
+    for line in std::io::stdin().lines() {
+        if line.unwrap() == "exit" {
+            break;
+        }
+        std::fs::write(project.join(format!("{TALK}.jsonl")), "{}").unwrap();
+        println!("done");
+    }
+    std::fs::remove_file(note).unwrap();
 }
 
 /// The same for kubectl. It needs a moment for everything, like the real one.
@@ -1608,6 +1639,10 @@ fn script(folder: &std::path::Path) {
     });
     main_do(|| app().change(|s| s.ask = true));
 
+    search(folder);
+    conversation();
+    secure_input();
+
     println!("home assistant");
     let server = StandIn::start();
     let address = server.address();
@@ -2892,6 +2927,242 @@ fn script(folder: &std::path::Path) {
 }
 
 type Clipboard = Vec<Vec<(String, Vec<u8>)>>;
+
+/// Command-F, in a tab with a prompt.
+fn search(folder: &std::path::Path) {
+    println!("search");
+    let line = || part("CrustSearchLine");
+    let is_open = || !line().isHidden();
+    let is_typing = || {
+        let first = main_window().firstResponder();
+        first.is_some_and(|f| f.downcast_ref::<NSTextView>().is_some())
+    };
+    let is_at = |at: usize, all: usize| {
+        app().search_line().count() == (Count { at: Some(at), all })
+            && app().search_line().is_open()
+    };
+    let selected = || {
+        let session = app().active().unwrap();
+        let text = session.term.lock().selection_to_string();
+        text.unwrap_or_default()
+    };
+    run_line("clear; seq -f 'row %g.' 400");
+    wait("many rows", || {
+        screen().trim_end().ends_with("row 400.\n/usr >")
+    });
+    main_do(|| app().trim_sessions());
+    press_command(F, "f");
+    wait("Command-F opens the line", || {
+        is_open() && is_typing() && app().search_line().count().all == 0
+    });
+    let count = main_do(|| app().active().unwrap().term.lock().history_size());
+    assert!(
+        count < 200,
+        "nothing is unpacked before there is something to find"
+    );
+    main_do(|| type_question("row 3"));
+    wait("it searches while somebody types", || is_at(1, 111));
+    main_do(|| type_question("9"));
+    wait("the newest match comes first", || {
+        is_at(1, 11) && screen().contains("row 399.") && selected() == "row 39"
+    });
+    pause(300);
+    main_do(|| save(&main_window().contentView().unwrap(), folder, "search"));
+    press(RETURN, "\r");
+    wait("Return goes up", || is_at(2, 11));
+    press(UP, "\u{f700}");
+    wait("so does the arrow", || is_at(3, 11));
+    press(DOWN, "\u{f701}");
+    wait("and the other one down", || is_at(2, 11));
+    main_do(|| command(G, "g"));
+    wait("Command-G goes up", || is_at(3, 11));
+    let shift = NSEventModifierFlags::Shift;
+    main_do(|| key(G, "G", NSEventModifierFlags::Command | shift));
+    wait("and with Shift down", || is_at(2, 11));
+    for _ in 0..2 {
+        main_do(|| key(G, "G", NSEventModifierFlags::Command | shift));
+    }
+    wait("after the newest comes the oldest", || {
+        is_at(11, 11) && screen().contains("row 39.") && !screen().contains("row 390.")
+    });
+    pause(200);
+    main_do(|| {
+        save(
+            &main_window().contentView().unwrap(),
+            folder,
+            "search-far-up",
+        )
+    });
+    main_do(|| app().active().unwrap().write(&b"echo row 39\r"[..]));
+    wait("new output is counted and moves nothing", || {
+        is_at(13, 13) && screen().contains("row 39.") && selected() == "row 39"
+    });
+    main_do(|| command(C, "c"));
+    wait("Command-C copies the match", || {
+        let board = NSPasteboard::generalPasteboard();
+        let text = board.stringForType(unsafe { NSPasteboardTypeString });
+        text.is_some_and(|t| t.to_string() == "row 39")
+    });
+    main_do(|| type_question("x"));
+    wait("nothing is like that", || {
+        let count = app().search_line().count();
+        is_open() && count == Count::default() && selected().is_empty()
+    });
+    pause(150);
+    main_do(|| save(&line(), folder, "search-nothing"));
+    main_do(|| command(K, "k"));
+    wait("the line that asks takes its place", || {
+        !is_open() && phase().is_some() && is_typing()
+    });
+    press_command(F, "f");
+    wait("and the other way round, with the text of before", || {
+        is_open() && phase().is_none() && is_typing() && {
+            let first = main_window().firstResponder().unwrap();
+            let editor = first.downcast::<NSTextView>().unwrap();
+            editor.string().to_string() == "row 39x"
+                && NSTextInputClient::selectedRange(&*editor).length == 7
+        }
+    });
+    main_do(|| type_question("ROW 1"));
+    wait("a capital letter makes it exact", || {
+        app().search_line().count() == Count::default()
+    });
+    press(ESCAPE, "\u{1b}");
+    wait("Escape closes it", || !is_open() && has_terminal_focus());
+
+    main_do(|| {
+        command(G, "g");
+        type_question("row 40");
+    });
+    wait(
+        "Command-G opens it, and it begins at what can be seen",
+        || is_at(2, 2) && screen().contains("row 40."),
+    );
+    let before = tabs_now();
+    main_do(|| command(T, "t"));
+    wait("a new tab has nothing to do with it", || {
+        tabs().1 == before.1 + 1 && !is_open() && has_terminal_focus()
+    });
+    main_do(|| command(W, "w"));
+    wait("back again", || tabs() == before && !is_open());
+    assert_eq!(main_do(selected), "row 40", "the match is still selected");
+    run_line("clear");
+    wait("typing goes on at the prompt", || {
+        !screen().contains("row") && selected().is_empty()
+    });
+}
+
+/// A conversation with Claude Code comes back with its tab.
+fn conversation() {
+    println!("conversations");
+    let before = tabs_now();
+    let saved = || {
+        let list = NSUserDefaults::standardUserDefaults();
+        let list = list.stringArrayForKey(ns_string!("tabConnections"));
+        let last = list.and_then(|l| l.lastObject());
+        last.map(|l| l.to_string()).unwrap_or_default()
+    };
+    main_do(|| {
+        while app().tab_position().0 + 1 < app().tab_position().1 {
+            app().cycle_tab(1);
+        }
+        command(T, "t");
+    });
+    wait("a new tab", || {
+        tabs() == (before.1, before.1 + 1) && screen().trim_end().ends_with('>')
+    });
+    run_line("clear; CLAUDE_CONFIG_DIR=$ZDOTDIR/work $ZDOTDIR/claude-code");
+    wait("it asks", || screen().contains("what can I do"));
+    pause(400);
+    assert_eq!(main_do(saved), "", "nothing was said yet");
+    run_line("fix it");
+    let is_ours = |command: &str| {
+        command.starts_with("CLAUDE_CONFIG_DIR=") && command.ends_with(&format!("--resume {TALK}"))
+    };
+    wait("the conversation is remembered", || is_ours(&saved()));
+    main_do(|| app().change(|s| s.confirm_close = false));
+    main_do(|| command(W, "w"));
+    wait("the tab is closed", || tabs().1 == before.1);
+    let flags = NSEventModifierFlags::Command | NSEventModifierFlags::Shift;
+    main_do(|| key(T, "T", flags));
+    wait("and comes back with the command at the prompt", || {
+        let text = screen().replace('\n', "");
+        tabs().1 == before.1 + 1
+            && text
+                .trim_end()
+                .ends_with(&format!("claude --resume {TALK}"))
+    });
+    pause(500);
+    assert!(main_do(|| !screen().contains("going on")), "it only waits");
+    assert!(is_ours(&main_do(saved)), "also for the next restart");
+    press(RETURN, "\r");
+    wait("Return goes on with it", || {
+        screen().contains(&format!("going on with {TALK}"))
+    });
+    main_do(|| key(2, "\u{4}", NSEventModifierFlags::Control));
+    wait("once it is over, nobody wants it back", || {
+        saved().is_empty() && screen().trim_end().ends_with('>')
+    });
+    main_do(|| command(W, "w"));
+    wait("closed", || tabs().1 == before.1);
+    main_do(|| {
+        app().change(|s| s.confirm_close = true);
+        app().select_tab(before.0);
+    });
+}
+
+/// While a password is typed, no other program can read along on the keyboard.
+fn secure_input() {
+    println!("secure input");
+    let is_on = || app().has_secure_input();
+    let before = tabs_now();
+    main_do(|| command(T, "t"));
+    wait("a new tab", || {
+        tabs().1 == before.1 + 1 && screen().trim_end().ends_with('>')
+    });
+    assert!(!main_do(is_on), "not at the prompt");
+    // Says nothing after the password, and goes on for a while.
+    run_line("clear; echo first; stty -echo; read -r a; stty echo; sleep 3; echo $a");
+    wait("on while nothing of it is shown", is_on);
+    main_do(|| command(T, "t"));
+    wait("off in another tab", || {
+        tabs().1 == before.1 + 2 && !app().has_secure_input()
+    });
+    main_do(|| command(W, "w"));
+    wait("on again after coming back", || {
+        tabs().1 == before.1 + 1 && app().has_secure_input()
+    });
+    main_do(|| command(F, "f"));
+    wait("off while another field has the keyboard", || {
+        !app().has_secure_input()
+    });
+    press(ESCAPE, "\u{1b}");
+    wait("on when the terminal has it back", is_on);
+    main_do(|| command(H, "h"));
+    wait("off while Crust is hidden", || !app().has_secure_input());
+    show_again();
+    wait("on when it is back", is_on);
+    // Until then the last output has been dealt with, and only Return is left as a reason.
+    pause(500);
+    run_line("secret");
+    wait("off after Return", || !app().has_secure_input());
+    assert!(
+        main_do(|| !screen().contains("secret")),
+        "it does not wait for the next output"
+    );
+    wait("the password has arrived", || screen().contains("secret"));
+    main_do(|| app().change(|s| s.confirm_close = false));
+    main_do(|| command(W, "w"));
+    wait("closed", || tabs().1 == before.1);
+    main_do(|| {
+        app().change(|s| s.confirm_close = true);
+        app().select_tab(before.0);
+    });
+}
+
+fn tabs_now() -> (usize, usize) {
+    main_do(tabs)
+}
 
 /// Everything on the clipboard, in every format it is there in.
 fn clipboard() -> Clipboard {

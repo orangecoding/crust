@@ -20,6 +20,7 @@ use crust::app::{app, try_app};
 use crust::config::Animation;
 use crust::home::{Failure, State};
 use crust::hotkey::Hotkey;
+use crust::install::Installed;
 use crust::limits::Assistant;
 use crust::search::Count;
 use crust::settings::Page;
@@ -2451,39 +2452,7 @@ fn script(folder: &std::path::Path) {
         app().change(|s| s.status_bar = true);
     });
 
-    println!("a new version");
-    main_do(|| {
-        app().change(|s| s.check_updates = true);
-        app().set_update(Some(Update {
-            version: "9.9.9".into(),
-            news: "## 9.9.9 (2099-01-01)\n\n### New\n\n- `vi` can **fly**, and this sentence is long enough to need a second line.\n- See [the page](https://example.org).\n\n## 9.9.8\n\nNothing much.\n".into(),
-        }));
-        save(&part("CrustTabBar"), folder, "arrow");
-    });
-    main_do(|| {
-        let width = part("CrustTabBar").bounds().size.width;
-        click("CrustTabBar", width - 32.0 - 13.0, 14.0);
-    });
-    wait("the arrow shows what is new", || {
-        window("What’s New").is_some_and(|w| w.isKeyWindow())
-    });
-    pause(300);
-    main_do(|| {
-        let page = window("What’s New").unwrap().contentView().unwrap();
-        save(&page, folder, "news");
-    });
-    main_do(|| window("What’s New").unwrap().performClose(None));
-    wait("the menu still leads there", || {
-        let menu = NSApplication::sharedApplication(mtm()).mainMenu().unwrap();
-        let menu = menu.itemAtIndex(0).unwrap().submenu().unwrap();
-        let item = menu.itemWithTitle(ns_string!("Crust 9.9.9 Is Here…"));
-        item.is_some_and(|i| !i.isHidden())
-    });
-    main_do(|| {
-        app().set_update(None);
-        app().change(|s| s.check_updates = false);
-        main_window().makeKeyAndOrderFront(None);
-    });
+    new_version(folder);
 
     println!("clipboard and selection");
     // What comes out is not on the clipboard yet.
@@ -2927,6 +2896,90 @@ fn script(folder: &std::path::Path) {
 }
 
 type Clipboard = Vec<Vec<(String, Vec<u8>)>>;
+
+/// Tells about a new version, and installs it if it can.
+fn new_version(folder: &std::path::Path) {
+    println!("a new version");
+    main_do(|| {
+        app().change(|s| s.check_updates = true);
+        app().set_update(Some(Update {
+            version: "9.9.9".into(),
+            place: None,
+            news: "## 9.9.9 (2099-01-01)\n\n### New\n\n- `vi` can **fly**, and this sentence is long enough to need a second line.\n- See [the page](https://example.org).\n\n## 9.9.8\n\nNothing much.\n".into(),
+        }));
+        save(&part("CrustTabBar"), folder, "arrow");
+    });
+    main_do(|| {
+        let width = part("CrustTabBar").bounds().size.width;
+        click("CrustTabBar", width - 32.0 - 13.0, 14.0);
+    });
+    wait("the arrow shows what is new", || {
+        window("What’s New").is_some_and(|w| w.isKeyWindow())
+    });
+    pause(300);
+    main_do(|| {
+        let page = window("What’s New").unwrap().contentView().unwrap();
+        save(&page, folder, "news");
+    });
+    main_do(|| window("What’s New").unwrap().performClose(None));
+    wait("the menu still leads there", || {
+        let menu = NSApplication::sharedApplication(mtm()).mainMenu().unwrap();
+        let menu = menu.itemAtIndex(0).unwrap().submenu().unwrap();
+        let item = menu.itemWithTitle(ns_string!("Crust 9.9.9 Is Here…"));
+        item.is_some_and(|i| !i.isHidden())
+    });
+
+    let button = |action| {
+        let views = all_views(&*window("What’s New")?.contentView()?);
+        let buttons = views
+            .into_iter()
+            .filter_map(|v| v.downcast::<NSButton>().ok());
+        buttons.into_iter().find(|b| b.action() == Some(action))
+    };
+    let title = move |action| button(action).map(|b| b.title().to_string());
+    let says = |text: &str| {
+        let page = window("What’s New").and_then(|w| w.contentView());
+        let views = page.map(|p| all_views(&p)).unwrap_or_default();
+        let mut labels = views.iter().filter_map(|v| v.downcast_ref::<NSTextField>());
+        labels.any(|l| l.stringValue().to_string().contains(text))
+    };
+    main_do(|| app().show_news());
+    wait("without an installed app there is only the browser", || {
+        title(sel!(download:)).as_deref() == Some("Download…") && title(sel!(install:)).is_none()
+    });
+    main_do(|| {
+        app().set_update(Some(Update {
+            version: "9.9.9".into(),
+            // Crust may not write there, so it stops before it asks GitHub.
+            place: Some(Installed::new("/no/such/folder/Crust.app".into(), "never")),
+            news: "## 9.9.9\n\nNothing much.\n".into(),
+        }));
+        app().show_news();
+    });
+    wait("an installed one can do it itself", || {
+        title(sel!(install:)).as_deref() == Some("Install and Restart")
+    });
+    main_do(|| {
+        let page = window("What’s New").unwrap().contentView().unwrap();
+        save(&page, folder, "news-2");
+    });
+    main_do(|| unsafe { button(sel!(install:)).unwrap().performClick(None) });
+    wait("if that does not work, it says why", || {
+        says("may not replace itself") && title(sel!(download:)).as_deref() == Some("Download…")
+    });
+    main_do(|| {
+        let page = window("What’s New").unwrap().contentView().unwrap();
+        save(&page, folder, "news-3");
+        unsafe { button(sel!(download:)).unwrap().performClick(None) };
+    });
+    let opened = OPENED.lock().unwrap().last().cloned();
+    assert_eq!(opened.as_deref(), Some(crust::updates::LATEST));
+    main_do(|| {
+        app().set_update(None);
+        app().change(|s| s.check_updates = false);
+        main_window().makeKeyAndOrderFront(None);
+    });
+}
 
 /// Command-F, in a tab with a prompt.
 fn search(folder: &std::path::Path) {

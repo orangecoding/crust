@@ -1,7 +1,9 @@
 //! The window that tells what is new in the next version.
 
+use std::cell::{Cell, OnceCell};
+
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
@@ -9,6 +11,7 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 
 use crate::app::app;
+use crate::install::{Failure, Installed};
 use crate::links::{self, Target};
 use crate::markdown::{Block, Span, blocks};
 use crate::ui::{Look, paragraph, rect};
@@ -17,12 +20,25 @@ use crate::updates::{LATEST, Update};
 const SIZE: NSSize = NSSize::new(520.0, 440.0);
 /// Height of the row with the buttons.
 const BUTTONS: f64 = 56.0;
+/// Where the buttons begin, seen from the right.
+const EDGE: f64 = 270.0;
+
+pub struct Ivars {
+    window: OnceCell<Retained<NSWindow>>,
+    /// Installs the new version, or leads to the download.
+    button: OnceCell<Retained<NSButton>>,
+    /// What went wrong.
+    hint: OnceCell<Retained<NSTextField>>,
+    version: String,
+    place: Option<Installed>,
+    is_loading: Cell<bool>,
+}
 
 define_class!(
     // SAFETY: NSObject has no requirements for subclasses, and there is no Drop.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = std::cell::OnceCell<Retained<NSWindow>>]
+    #[ivars = Ivars]
     #[name = "CrustNews"]
     pub struct NewsWindow;
 
@@ -31,11 +47,23 @@ define_class!(
     unsafe impl NSWindowDelegate for NewsWindow {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _: &NSNotification) {
+            // Whoever closes it does not want it now.
+            self.ivars().is_loading.set(false);
             app().window_closes();
         }
     }
 
     impl NewsWindow {
+        #[unsafe(method(install:))]
+        fn install(&self, _sender: Option<&AnyObject>) {
+            let iv = self.ivars();
+            if let Some(place) = &iv.place {
+                iv.is_loading.set(true);
+                self.offer("Loading…", None);
+                app().install_update(place.clone(), iv.version.clone());
+            }
+        }
+
         #[unsafe(method(download:))]
         fn download(&self, _sender: Option<&AnyObject>) {
             links::open(&Target::Web(LATEST.into()));
@@ -51,22 +79,66 @@ define_class!(
 
 impl NewsWindow {
     pub fn new(mtm: MainThreadMarker, update: &Update) -> Retained<NewsWindow> {
-        let this = Self::alloc(mtm).set_ivars(std::cell::OnceCell::new());
+        let this = Self::alloc(mtm).set_ivars(Ivars {
+            window: OnceCell::new(),
+            button: OnceCell::new(),
+            hint: OnceCell::new(),
+            version: update.version.clone(),
+            place: update.place.clone(),
+            is_loading: Cell::new(false),
+        });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let window = this.build(update);
         window.setDelegate(Some(ProtocolObject::from_ref(&*this)));
-        let _ = this.ivars().set(window);
+        let _ = this.ivars().window.set(window);
+        this.offer_to_install();
         this
     }
 
+    /// Whether somebody still waits here for the new version.
+    pub fn is_loading(&self) -> bool {
+        self.ivars().is_loading.get()
+    }
+
+    /// Goes back to the start, because the user does not want to end the programs in the tabs.
+    pub fn offer_to_install(&self) {
+        self.ivars().is_loading.set(false);
+        match self.ivars().place {
+            Some(_) => self.offer("Install and Restart", Some(sel!(install:))),
+            None => self.offer("Download…", Some(sel!(download:))),
+        }
+    }
+
+    /// Leaves it to the browser.
+    pub fn failed(&self, failure: Failure) {
+        self.ivars().is_loading.set(false);
+        if let Some(hint) = self.ivars().hint.get() {
+            hint.setStringValue(&NSString::from_str(failure.text()));
+            // In the middle of the row, with one line as well as with two.
+            let width = hint.frame().size.width;
+            let height = hint.sizeThatFits(NSSize::new(width, 0.0)).height;
+            hint.setFrame(rect(16.0, (BUTTONS - height) / 2.0, width, height));
+        }
+        self.offer("Download…", Some(sel!(download:)));
+    }
+
+    fn offer(&self, title: &str, action: Option<Sel>) {
+        if let Some(button) = self.ivars().button.get() {
+            button.setTitle(&NSString::from_str(title));
+            button.setEnabled(action.is_some());
+            // SAFETY: These are methods of this object.
+            unsafe { button.setAction(action) };
+        }
+    }
+
     pub fn show(&self) {
-        if let Some(window) = self.ivars().get() {
+        if let Some(window) = self.ivars().window.get() {
             window.makeKeyAndOrderFront(None);
         }
     }
 
     pub fn close(&self) {
-        if let Some(window) = self.ivars().get() {
+        if let Some(window) = self.ivars().window.get() {
             window.close();
         }
     }
@@ -86,7 +158,7 @@ impl NewsWindow {
         };
         window.setTitle(ns_string!("What’s New"));
         unsafe { window.setReleasedWhenClosed(false) };
-        window.setContentMinSize(NSSize::new(360.0, 240.0));
+        window.setContentMinSize(NSSize::new(480.0, 240.0));
         window.setCollectionBehavior(NSWindowCollectionBehavior::MoveToActiveSpace);
         window.center();
         let root = window
@@ -122,10 +194,22 @@ impl NewsWindow {
             root.addSubview(&b);
             b
         };
-        let download = button("Download…", sel!(download:), SIZE.width - 136.0, 120.0);
-        download.setKeyEquivalent(ns_string!("\r"));
-        let later = button("Later", sel!(later:), SIZE.width - 232.0, 90.0);
+        let main = button("", sel!(download:), SIZE.width - 176.0, 160.0);
+        main.setKeyEquivalent(ns_string!("\r"));
+        let _ = self.ivars().button.set(main);
+        let later = button("Later", sel!(later:), SIZE.width - EDGE, 90.0);
         later.setKeyEquivalent(ns_string!("\u{1b}"));
+
+        let hint = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
+        hint.setFrame(rect(16.0, 8.0, SIZE.width - EDGE - 24.0, 40.0));
+        hint.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        hint.setFont(Some(&NSFont::systemFontOfSize(
+            NSFont::smallSystemFontSize(),
+        )));
+        hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        hint.setSelectable(false);
+        root.addSubview(&hint);
+        let _ = self.ivars().hint.set(hint);
         window
     }
 }

@@ -23,6 +23,7 @@ use crate::git;
 use crate::home::{self, Address};
 use crate::homeline::HomeLine;
 use crate::hotkey::{self, Hotkey, Registration};
+use crate::install::{self, Failure, Installed, Ready};
 use crate::kube;
 use crate::limits::{self, Assistant, Limits};
 use crate::login;
@@ -151,6 +152,10 @@ pub struct App {
     /// A newer version than this one.
     update: RefCell<Option<Update>>,
     news_window: RefCell<Option<Retained<NewsWindow>>>,
+    /// A new version is being loaded.
+    is_updating: Cell<bool>,
+    /// The new version is in place, and nothing may stop the restart any more.
+    is_restarting: Cell<bool>,
     sampler: RefCell<Sampler>,
     timer: RefCell<Option<Retained<NSTimer>>>,
 }
@@ -314,6 +319,8 @@ impl App {
             updates: RefCell::default(),
             update: RefCell::default(),
             news_window: RefCell::default(),
+            is_updating: Cell::new(false),
+            is_restarting: Cell::new(false),
             sampler: RefCell::default(),
             timer: RefCell::default(),
         }));
@@ -799,6 +806,37 @@ impl App {
         let window = NewsWindow::new(self.mtm, &update);
         self.show_alone(|_| window.show());
         self.news_window.replace(Some(window));
+    }
+
+    /// Loads a new version, puts it in the place of this one and starts again with it.
+    pub fn install_update(&self, place: Installed, version: String) {
+        // One that is still on its way does it for this window as well.
+        if self.is_updating.replace(true) {
+            return;
+        }
+        std::thread::spawn(move || {
+            let ready = install::load(&place, &version);
+            on_main(move |app| {
+                app.is_updating.set(false);
+                app.update_loaded(&place, ready);
+            });
+        });
+    }
+
+    fn update_loaded(&self, place: &Installed, ready: Result<Ready, Failure>) {
+        let window = self.news_window.borrow().clone();
+        let Some(window) = window.filter(|w| w.is_loading()) else {
+            return;
+        };
+        if ready.is_ok() && !self.may_end_all("Restart") {
+            return window.offer_to_install();
+        }
+        if let Err(failure) = ready.and_then(Ready::install) {
+            return window.failed(failure);
+        }
+        self.is_restarting.set(true);
+        install::start_again(place);
+        self.ns_app().terminate(None);
     }
 
     // Hotkey
@@ -2021,7 +2059,7 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
-            if try_app().is_none_or(|a| a.may_end_all("Quit")) {
+            if try_app().is_none_or(|a| a.is_restarting.get() || a.may_end_all("Quit")) {
                 // The size of the window is about to be saved.
                 if let Some(app) = try_app() {
                     app.tour.end();

@@ -1,8 +1,8 @@
 //! Keeps a token in the keychain.
 //!
 //! The program `security` does it, not Crust itself. The keychain remembers which app has stored
-//! something, and as Crust is signed without a certificate, every version is another app. After an
-//! update macOS would ask for the password.
+//! something. A Crust that somebody has built has no certificate, so every build is another app, and
+//! macOS would ask for the password after each one.
 
 use std::io::Write;
 use std::path::PathBuf;

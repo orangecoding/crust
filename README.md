@@ -82,13 +82,15 @@ The token is in your keychain. Other programs you run can read it there too. Wit
 
 You need a Mac with Apple silicon and macOS 14 or later.
 
-1. Get the zip from the [latest release](https://github.com/orangecoding/crust/releases/latest) and unpack it.
-2. Move Crust to your Applications folder.
-3. Apple has not notarized the app, so macOS refuses to open it at first. Allow it in System Settings under Privacy & Security, or run this:
+You need a terminal once more, for this line:
 
 ```sh
-xattr -d com.apple.quarantine /Applications/Crust.app
+curl -fsSL https://raw.githubusercontent.com/orangecoding/crust/master/install.sh | sh
 ```
+
+It gets the latest release, checks its signature, puts Crust into your Applications folder and opens it. It asks for no password. If you want to know what you are running there, [install.sh](install.sh) is short.
+
+You can also do it by hand. Get the zip from the [latest release](https://github.com/orangecoding/crust/releases/latest), unpack it and move Crust to your Applications folder. Apple has not notarized the app (that costs money every year), so macOS refuses to open it at first if it comes from the browser. Allow it in System Settings under Privacy & Security, or run `xattr -d com.apple.quarantine /Applications/Crust.app`.
 
 There is no hotkey yet. The tour at the first start asks for one at the end. If you skip that, open the settings with Cmd+Comma, click the field at the top of "Window" and press the one you want.
 
@@ -277,9 +279,11 @@ Both can be switched off in the settings. If you remove Crust from the login ite
 
 ## New versions
 
-Four times a day Crust looks whether there is a new version. If so, a small arrow appears next to the tabs, and the Crust menu gets an entry, too. Both show what is new, straight from the [changelog](CHANGELOG.md), with a button that leads to the download. Crust installs nothing by itself.
+Four times a day Crust looks whether there is a new version. If so, a small arrow appears next to the tabs, and the Crust menu gets an entry, too. Both show what is new, straight from the [changelog](CHANGELOG.md), with a button that installs it and starts Crust again. Your tabs come back. If programs are still running in them, Crust asks first. Nothing is installed unless you press that button.
 
-For this it asks GitHub for the address of the latest release and, if that is a newer one, for the changelog. Nothing else is sent. "Look for new versions" in the settings switches it off.
+Crust only takes an update that is signed with the same certificate as itself, and the old version stays where it is until the new one has been checked. If you have built Crust yourself, or it may not write to its folder, the button leads to the download in the browser instead.
+
+To find out about new versions it asks GitHub for the address of the latest release and, if that is a newer one, for the changelog. Nothing else is sent. "Look for new versions" in the settings switches it off.
 
 ## Keys
 
@@ -343,7 +347,9 @@ Raise the version in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follow
 ./scripts/release.sh
 ```
 
-It runs the tests, builds the last commit and asks before it publishes anything. With `--dry-run` it only builds the zip. GitHub used to do this after every push, but too often it had no Mac to spare.
+It runs the tests, builds the last commit, signs it and asks before it publishes anything. With `--dry-run` it only builds the zip. GitHub used to do this after every push, but too often it had no Mac to spare.
+
+The certificate for that is self-made, by [certificate.sh](scripts/certificate.sh). It costs nothing and Apple does not know it, but it tells macOS and Crust that two versions come from the same person. The secret half is in `~/.config/crust/signing.pem` and must not get lost: without it no installed Crust accepts another update. If you publish a fork, make your own and put its mark into `install.sh`.
 
 Terminal emulation comes from [alacritty_terminal](https://crates.io/crates/alacritty_terminal).
 

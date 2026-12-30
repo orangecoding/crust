@@ -7,6 +7,8 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
+use crate::install::Installed;
+
 /// Leads to the newest release, also for the browser.
 pub const LATEST: &str = "https://github.com/orangecoding/crust/releases/latest";
 const CHANGELOG: &str = "https://raw.githubusercontent.com/orangecoding/crust/master/CHANGELOG.md";
@@ -18,6 +20,8 @@ pub struct Update {
     pub version: String,
     /// The part of the changelog the user does not have yet, in Markdown.
     pub news: String,
+    /// The installed app, if Crust can put the new version there by itself.
+    pub place: Option<Installed>,
 }
 
 /// GitHub did not answer, or not in a way that makes sense.
@@ -37,6 +41,7 @@ pub fn look(current: &str) -> Result<Option<Update>, Unknown> {
     Ok(Some(Update {
         version: latest.map(|n| n.to_string()).join("."),
         news: news(&changelog, current, latest),
+        place: Installed::find(),
     }))
 }
 

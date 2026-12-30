@@ -2,6 +2,17 @@
 
 What is new in Crust, latest version first. The downloads are on the [releases page](https://github.com/orangecoding/crust/releases).
 
+## 2.5.0 (2026-12-30)
+
+### New
+
+- Crust updates itself. The window with the news now has the button "Install and Restart": it loads the new version, checks that it comes from the same place as the one you have, puts it in its place and starts again. Your tabs come back, and nothing happens unless you press it. Coming from 2.4.0 or older you still have to get this version yourself, one last time.
+- One line in a terminal installs Crust, and macOS has nothing to complain about: `curl -fsSL https://raw.githubusercontent.com/orangecoding/crust/master/install.sh | sh`. It also brings an older version up to date.
+
+### Changed
+
+- Releases are signed with a certificate of their own. Until now every version was another app for macOS, from now on they are all the same one. This time macOS may ask again for permissions you have already given.
+
 ## 2.4.0 (2026-12-30)
 
 ### New

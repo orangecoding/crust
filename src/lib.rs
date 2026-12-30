@@ -22,6 +22,7 @@ pub mod homehelp;
 pub mod homeline;
 pub mod hotkey;
 pub mod input;
+pub mod install;
 pub mod kube;
 pub mod kubectl;
 pub mod limits;

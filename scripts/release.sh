@@ -76,7 +76,7 @@ cargo test --quiet --locked --lib --test render
 
 say "Building"
 ./scripts/bundle.sh
-codesign --verify --strict dist/Crust.app
+./scripts/sign.sh dist/Crust.app
 if grep -rqaF -e "$HOME" -e "$work" dist/Crust.app; then
     stop "The app contains paths of this Mac. Not publishing that."
 fi
@@ -131,9 +131,13 @@ cat >> notes.md <<'NOTES'
 
 ### Installing it
 
-For Macs with Apple silicon and macOS 14 or later. Unpack the zip and move Crust to your Applications folder.
+For Macs with Apple silicon and macOS 14 or later. Paste this into a terminal:
 
-The app is not notarized by Apple, so macOS refuses to open it at first. You can allow it in System Settings under Privacy & Security, or with `xattr -d com.apple.quarantine /Applications/Crust.app`.
+```sh
+curl -fsSL https://raw.githubusercontent.com/orangecoding/crust/master/install.sh | sh
+```
+
+Or unpack the zip and move Crust to your Applications folder. Apple has not notarized the app, so macOS refuses to open it at first if it comes from the browser. You can allow it in System Settings under Privacy & Security, or with `xattr -d com.apple.quarantine /Applications/Crust.app`.
 NOTES
 
 say "Publishing"

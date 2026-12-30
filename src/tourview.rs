@@ -1108,7 +1108,7 @@ fn ask() -> Card {
 
 fn home() -> Card {
     let state = app().home_state();
-    let is_ready = matches!(state, home::State::Good);
+    let is_ready = matches!(state, home::State::Good(_));
     let state = tour::home_state(&state);
     let mut b = Builder::new(18.0, 16.0);
     b.key("⌘H");

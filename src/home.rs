@@ -70,6 +70,16 @@ impl Address {
         Some(Address { is_secure, place })
     }
 
+    /// The same for an address on the internet. Without `http://` in front it is a secure one,
+    /// because the token must not go there for everybody to read.
+    pub fn parse_outside(text: &str) -> Option<Address> {
+        let text = text.trim();
+        match text.contains("://") {
+            true => Address::parse(text),
+            false => Address::parse(&format!("https://{text}")),
+        }
+    }
+
     fn scheme(&self, plain: &str) -> String {
         let secure = if self.is_secure { "s" } else { "" };
         format!("{plain}{secure}://{}", self.place)
@@ -104,8 +114,102 @@ impl Address {
     }
 }
 
+/// By which address Crust has got through, and why not by the other one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// There is no other.
+    Only,
+    Inside,
+    /// The one from outside, because the one inside does not answer.
+    Outside,
+    /// The one from outside, because this is not the network at home.
+    Elsewhere,
+}
+
+/// The addresses of one Home Assistant.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Home {
+    /// Only good in the network at home.
+    pub inside: Option<Address>,
+    /// Good from everywhere.
+    pub outside: Option<Address>,
+}
+
+impl Home {
+    /// The marks next to the two addresses, after some or all of what there is to try.
+    pub fn marks(&self, is_at_home: bool, tried: &[Tried], is_done: bool) -> [Mark; 2] {
+        let has_both = self.inside.is_some() && self.outside.is_some();
+        let mark = |address: &Option<Address>, is_inside: bool| {
+            if address.is_none() {
+                return Mark::None;
+            }
+            if is_inside && has_both && !is_at_home {
+                return Mark::Strange;
+            }
+            let is_it = |way: Way| !has_both || is_inside == (way == Way::Inside);
+            match tried.iter().find(|(way, _)| is_it(*way)) {
+                Some((_, Ok(()))) => Mark::Good,
+                Some((_, Err(failure))) => Mark::Bad(failure.clone()),
+                None if is_done => Mark::None,
+                None => Mark::Trying,
+            }
+        };
+        [mark(&self.inside, true), mark(&self.outside, false)]
+    }
+
+    /// What to try, one after the other.
+    pub fn ways(self, is_at_home: bool) -> Vec<(Way, Address)> {
+        match (self.inside, self.outside) {
+            (Some(inside), Some(outside)) if is_at_home => {
+                vec![(Way::Inside, inside), (Way::Outside, outside)]
+            }
+            // In another network somebody else may have the address from home. Whoever asks for the
+            // token gets it, so there it must not even be tried.
+            (Some(_), Some(outside)) => vec![(Way::Elsewhere, outside)],
+            (inside, outside) => {
+                let one = inside.or(outside);
+                one.map(|a| (Way::Only, a)).into_iter().collect()
+            }
+        }
+    }
+}
+
+/// How trying one of the addresses has ended.
+pub type Tried = (Way, Result<(), Failure>);
+
+/// How one address is, for the mark next to it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Mark {
+    /// There is nothing to say about it.
+    #[default]
+    None,
+    Trying,
+    Good,
+    Bad(Failure),
+    /// Crust leaves it alone, because this is not the network at home.
+    Strange,
+    /// What was typed is not one.
+    NoAddress,
+}
+
+impl Mark {
+    pub fn explain(&self) -> Option<(Light, String)> {
+        let unknown = "Not tried, because Crust does not know this network.";
+        match self {
+            Mark::None => None,
+            Mark::Trying => Some((Light::Off, "Connecting…".into())),
+            Mark::Good => Some((Light::Good, "Connected".into())),
+            Mark::Bad(failure) => Some((Light::Bad, failure.explain())),
+            Mark::Strange => Some((Light::Off, unknown.into())),
+            Mark::NoAddress => Some((Light::Bad, "This is not an address.".into())),
+        }
+    }
+}
+
 /// So long connecting and signing in may take.
 const HELLO: Duration = Duration::from_secs(10);
+/// The same as long as there is another address to try. At home it takes a moment at most.
+const FIRST: Duration = Duration::from_secs(2);
 /// After so much silence nothing will come any more. Home Assistant gives up at the same time.
 const PATIENCE: Duration = Duration::from_secs(300);
 /// The reason for a timeout comes after the end.
@@ -119,7 +223,7 @@ const SILENT: &str = "Done, without an answer.";
 const NO_REASON: &str = "Home Assistant reports an error.";
 
 pub struct Request {
-    pub address: Address,
+    pub ways: Vec<(Way, Address)>,
     /// The one to go on with.
     pub conversation: Option<String>,
     pub sentence: String,
@@ -192,20 +296,22 @@ pub enum State {
     #[default]
     Empty,
     Trying,
-    Good,
+    Good(Way),
     Bad(Failure),
     /// What was typed is not one.
-    NoAddress,
+    NoAddress(String),
     NoToken,
 }
 
 impl State {
-    /// Whether the connection may work now without anything new being typed. Not after a refused
+    /// Whether there may be another answer now without anything new being typed. Not after a refused
     /// token: with a locked keychain, macOS would ask for the password again and again.
     pub fn is_worth_another_try(&self) -> bool {
         match self {
             State::Empty => true,
             State::Bad(failure) => *failure != Failure::Refused,
+            // This Mac may be in another network by now.
+            State::Good(way) => *way != Way::Only,
             _ => false,
         }
     }
@@ -214,16 +320,28 @@ impl State {
         match self {
             State::Empty => (
                 Light::Off,
-                "Enter both, and ⌘H asks your Home Assistant.".into(),
+                "Enter an address and the token, and ⌘H asks your Home Assistant. One address is enough.".into(),
             ),
             State::Trying => (Light::Off, "Connecting…".into()),
             // Whoever has got this far wants to know how to use it.
-            State::Good => (
+            State::Good(Way::Inside) => (
+                Light::Good,
+                "Connected at home\u{2028}Go to the terminal, press ⌘H and type what you want, for example \"Turn on the light in the kitchen\". In other networks Crust uses the external address.".into(),
+            ),
+            State::Good(Way::Outside) => (
+                Light::Good,
+                "Connected through the external address\u{2028}The internal one does not work here.".into(),
+            ),
+            State::Good(Way::Elsewhere) => (
+                Light::Good,
+                "Connected through the external address\u{2028}Crust does not know this network.".into(),
+            ),
+            State::Good(Way::Only) => (
                 Light::Good,
                 "Connected\u{2028}Go to the terminal, press ⌘H and type what you want, for example \"Turn on the light in the kitchen\". Return sends it, and the answer appears right there.".into(),
             ),
             State::Bad(failure) => (Light::Bad, failure.explain()),
-            State::NoAddress => (Light::Bad, "This is not an address.".into()),
+            State::NoAddress(text) => (Light::Bad, format!("\"{text}\" is not an address.")),
             State::NoToken => (Light::Bad, "This is not a token.".into()),
         }
     }
@@ -271,9 +389,47 @@ impl Drop for Asking {
     }
 }
 
-/// Tries whether the token is good. Takes as long as the server does.
-pub fn check(address: &Address, token: &str) -> Result<(), Failure> {
-    autoreleasepool(|_| Line::sign_in(address, token, Arc::default()).map(drop))
+/// Tries whether the token is good at each address. Takes as long as the server does, and tells
+/// after each one what is known by then, and whether that was all.
+pub fn check(ways: &[(Way, Address)], token: &str, mut tell: impl FnMut(&[Tried], bool)) {
+    let mut tried = Vec::new();
+    for (n, (way, address)) in ways.iter().enumerate() {
+        let patience = patience(n, ways.len());
+        let result =
+            autoreleasepool(|_| Line::sign_in(address, token, Arc::default(), patience).map(drop));
+        // It is the same Home Assistant, and it counts the wrong tokens.
+        let is_done = n + 1 == ways.len() || result == Err(Failure::Refused);
+        tried.push((*way, result));
+        tell(&tried, is_done);
+        if is_done {
+            break;
+        }
+    }
+}
+
+/// How long to wait for one of several addresses.
+fn patience(n: usize, count: usize) -> Duration {
+    if n + 1 == count { HELLO } else { FIRST }
+}
+
+/// The first address that works, or why none does.
+pub fn sum(tried: &[Tried]) -> Result<Way, Failure> {
+    if let Some((way, _)) = tried.iter().find(|(_, result)| result.is_ok()) {
+        return Ok(*way);
+    }
+    let failures = || tried.iter().filter_map(|(_, result)| result.as_ref().err());
+    let silent: Option<Vec<&str>> = failures()
+        .map(|failure| match failure {
+            Failure::Unreachable(shown) => Some(shown.as_str()),
+            _ => None,
+        })
+        .collect();
+    Err(match (silent, failures().next_back()) {
+        // Without a token there is nothing to try.
+        (_, None) => Failure::Refused,
+        (Some(silent), _) => Failure::Unreachable(silent.join(" or ")),
+        (None, Some(last)) => last.clone(),
+    })
 }
 
 fn ask(
@@ -282,7 +438,7 @@ fn ask(
     is_over: Arc<AtomicBool>,
     tell: &dyn Fn(Event),
 ) -> Result<String, Failure> {
-    let mut line = Line::sign_in(&request.address, token, is_over)?;
+    let mut line = Line::connect(&request.ways, token, is_over)?;
     if line.is_over.load(Ordering::Acquire) {
         // Called off before anything was said.
         return Err(Failure::Lost);
@@ -398,7 +554,34 @@ impl Drop for Line {
 }
 
 impl Line {
-    fn sign_in(address: &Address, token: &str, is_over: Arc<AtomicBool>) -> Result<Line, Failure> {
+    /// Takes the first address that answers. Nothing has been asked by then, so trying the next
+    /// one cannot do anything twice.
+    fn connect(
+        ways: &[(Way, Address)],
+        token: &str,
+        is_over: Arc<AtomicBool>,
+    ) -> Result<Line, Failure> {
+        let mut tried = Vec::new();
+        for (n, (way, address)) in ways.iter().enumerate() {
+            if is_over.load(Ordering::Acquire) {
+                return Err(Failure::Lost);
+            }
+            let patience = patience(n, ways.len());
+            match Line::sign_in(address, token, is_over.clone(), patience) {
+                Ok(line) => return Ok(line),
+                Err(Failure::Refused) => return Err(Failure::Refused),
+                Err(failure) => tried.push((*way, Err(failure))),
+            }
+        }
+        Err(sum(&tried).err().unwrap_or(Failure::Lost))
+    }
+
+    fn sign_in(
+        address: &Address,
+        token: &str,
+        is_over: Arc<AtomicBool>,
+        patience: Duration,
+    ) -> Result<Line, Failure> {
         let nobody = || Failure::Unreachable(address.shown().into());
         let url =
             NSURL::URLWithString(&NSString::from_str(&address.socket())).ok_or_else(nobody)?;
@@ -416,7 +599,7 @@ impl Line {
             is_over,
         };
         line.task.resume();
-        let until = Instant::now() + HELLO;
+        let until = Instant::now() + patience;
         loop {
             let left = until.saturating_duration_since(Instant::now());
             let message = line.receive(left);
@@ -512,6 +695,7 @@ mod standin;
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Instant;
 
@@ -566,6 +750,10 @@ mod tests {
         assert_eq!(a.socket(), "ws://ha.local:8123/api/websocket");
     }
 
+    fn only(address: &str) -> (Way, Address) {
+        (Way::Only, Address::parse(address).unwrap())
+    }
+
     fn send(
         server: &StandIn,
         sentence: &str,
@@ -573,7 +761,7 @@ mod tests {
     ) -> (Asking, Receiver<Event>) {
         let (tx, rx) = channel();
         let request = Request {
-            address: Address::parse(&server.address()).unwrap(),
+            ways: vec![only(&server.address())],
             conversation: conversation.map(String::from),
             sentence: sentence.into(),
         };
@@ -683,7 +871,7 @@ mod tests {
     fn nothing_goes_out_without_a_token_or_after_calling_off() {
         let server = StandIn::start();
         let request = || Request {
-            address: Address::parse(&server.address()).unwrap(),
+            ways: vec![only(&server.address())],
             conversation: None,
             sentence: "Licht an".into(),
         };
@@ -710,21 +898,230 @@ mod tests {
     #[test]
     fn checks_the_connection() {
         let server = StandIn::start();
-        let address = Address::parse(&server.address()).unwrap();
-        assert_eq!(check(&address, TOKEN), Ok(()));
-        assert_eq!(check(&address, "wrong"), Err(Failure::Refused));
-        let secure = server.address().replace("http:", "https:");
-        let secure = Address::parse(&secure).unwrap();
-        let place = secure.shown().to_string();
-        assert_eq!(check(&secure, TOKEN), Err(Failure::Certificate(place)));
-        // Bound and closed again, so nobody listens there.
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let place = free.local_addr().unwrap().to_string();
-        drop(free);
+        let ways = [only(&server.address())];
+        assert_eq!(check(&ways, TOKEN), Ok(Way::Only));
+        assert_eq!(check(&ways, "wrong"), Err(Failure::Refused));
+        let secure = only(&server.address().replace("http:", "https:"));
+        let place = secure.1.shown().to_string();
+        assert_eq!(check(&[secure], TOKEN), Err(Failure::Certificate(place)));
+        let place = nobody();
         let before = Instant::now();
-        let nobody = check(&Address::parse(&place).unwrap(), TOKEN);
-        assert_eq!(nobody, Err(Failure::Unreachable(place)));
+        let result = check(&[only(&place)], TOKEN);
+        assert_eq!(result, Err(Failure::Unreachable(place)));
         assert!(before.elapsed() < Duration::from_secs(2));
+    }
+
+    /// What all of it comes to.
+    fn check(ways: &[(Way, Address)], token: &str) -> Result<Way, Failure> {
+        let mut last = Vec::new();
+        super::check(ways, token, |tried, _| last = tried.to_vec());
+        sum(&last)
+    }
+
+    #[test]
+    fn tells_how_each_address_is() {
+        let told = |home: Home, token: &str| {
+            let mut all = Vec::new();
+            super::check(&home.ways(true), token, |tried, is_done| {
+                all.push((tried.to_vec(), is_done));
+            });
+            all
+        };
+        let (server, place) = (StandIn::start(), nobody());
+        let good = |way: Way| (way, Ok(()));
+        let silent = |way: Way| (way, Err(Failure::Unreachable(place.clone())));
+        // Nobody waits for the second one to learn that the first one works.
+        let all = told(home(&server.address(), &place), TOKEN);
+        let both = vec![good(Way::Inside), silent(Way::Outside)];
+        assert_eq!(all, [(vec![good(Way::Inside)], false), (both, true)]);
+        let all = told(home(&place, &server.address()), TOKEN);
+        let both = vec![silent(Way::Inside), good(Way::Outside)];
+        assert_eq!(all, [(vec![silent(Way::Inside)], false), (both, true)]);
+        let all = told(home(&server.address(), &server.address()), "wrong");
+        let refused = (Way::Inside, Err(Failure::Refused));
+        assert_eq!(all, [(vec![refused], true)], "once is enough");
+    }
+
+    #[test]
+    fn marks_each_address() {
+        let both = home("ha.local", "https://home.example.org");
+        let good = |way: Way| (way, Ok(()));
+        let bad = |way: Way| (way, Err(Failure::Offline));
+        let nothing: [Tried; 0] = [];
+        let trying = [Mark::Trying, Mark::Trying];
+        assert_eq!(both.marks(true, &nothing, false), trying);
+        let marks = both.marks(true, &[good(Way::Inside)], false);
+        assert_eq!(marks, [Mark::Good, Mark::Trying]);
+        let marks = both.marks(true, &[bad(Way::Inside), good(Way::Outside)], true);
+        assert_eq!(marks, [Mark::Bad(Failure::Offline), Mark::Good]);
+        let marks = both.marks(false, &nothing, false);
+        assert_eq!(marks, [Mark::Strange, Mark::Trying]);
+        let marks = both.marks(false, &[good(Way::Elsewhere)], true);
+        assert_eq!(marks, [Mark::Strange, Mark::Good]);
+        let refused = [(Way::Inside, Err(Failure::Refused))];
+        let marks = both.marks(true, &refused, true);
+        assert_eq!(marks, [Mark::Bad(Failure::Refused), Mark::None]);
+        for is_at_home in [true, false] {
+            let marks = |home: Home| home.marks(is_at_home, &[good(Way::Only)], true);
+            let (inside, outside) = (both.inside.clone(), both.outside.clone());
+            let one = Home {
+                inside,
+                outside: None,
+            };
+            assert_eq!(marks(one), [Mark::Good, Mark::None]);
+            let one = Home {
+                inside: None,
+                outside,
+            };
+            assert_eq!(marks(one), [Mark::None, Mark::Good]);
+        }
+    }
+
+    #[test]
+    fn explains_the_marks() {
+        let explained = |mark: Mark| mark.explain();
+        let shown = |light, text: &str| Some((light, text.to_string()));
+        assert_eq!(explained(Mark::None), None);
+        assert_eq!(explained(Mark::Trying), shown(Light::Off, "Connecting…"));
+        assert_eq!(explained(Mark::Good), shown(Light::Good, "Connected"));
+        let bad = Failure::Unreachable("ha.local:8123".into());
+        let text = "Home Assistant does not answer at ha.local:8123.";
+        assert_eq!(explained(Mark::Bad(bad)), shown(Light::Bad, text));
+        let text = "Not tried, because Crust does not know this network.";
+        assert_eq!(explained(Mark::Strange), shown(Light::Off, text));
+        let text = "This is not an address.";
+        assert_eq!(explained(Mark::NoAddress), shown(Light::Bad, text));
+    }
+
+    /// An address where nobody listens: bound and closed again.
+    fn nobody() -> String {
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap().to_string()
+    }
+
+    /// Somebody who listens and never says anything. Tells whether anybody has come.
+    struct Silent(TcpListener);
+
+    impl Silent {
+        fn new() -> Silent {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            Silent(listener)
+        }
+
+        fn address(&self) -> String {
+            self.0.local_addr().unwrap().to_string()
+        }
+
+        fn has_visitors(&self) -> bool {
+            self.0.accept().is_ok()
+        }
+    }
+
+    fn home(inside: &str, outside: &str) -> Home {
+        let address = |text| Some(Address::parse(text).unwrap());
+        Home {
+            inside: address(inside),
+            outside: address(outside),
+        }
+    }
+
+    #[test]
+    fn an_address_outside_is_a_secure_one() {
+        let base = |t: &str| Address::parse_outside(t).map(|a| a.base());
+        let wanted = Some("https://home.example.org".to_string());
+        for text in [
+            "home.example.org",
+            " home.example.org/lovelace ",
+            "https://home.example.org",
+        ] {
+            assert_eq!(base(text), wanted, "{text}");
+        }
+        let odd = base("home.example.org:8443");
+        assert_eq!(odd.as_deref(), Some("https://home.example.org:8443"));
+        let plain = base("http://home.example.org");
+        let wanted = Some("http://home.example.org");
+        assert_eq!(plain.as_deref(), wanted, "if somebody insists");
+        assert_eq!(base("home example"), None);
+        assert_eq!(base(""), None);
+    }
+
+    #[test]
+    fn chooses_by_the_network() {
+        let both = home("ha.local", "https://home.example.org");
+        let (a, b) = (both.inside.clone().unwrap(), both.outside.clone().unwrap());
+        let ways = [(Way::Inside, a.clone()), (Way::Outside, b.clone())];
+        assert_eq!(both.clone().ways(true), ways);
+        let ways = [(Way::Elsewhere, b.clone())];
+        assert_eq!(both.ways(false), ways, "nothing goes to a stranger");
+        for is_at_home in [true, false] {
+            let one = |inside: Option<&Address>, outside: Option<&Address>| {
+                let (inside, outside) = (inside.cloned(), outside.cloned());
+                Home { inside, outside }.ways(is_at_home)
+            };
+            assert_eq!(one(Some(&a), None), [(Way::Only, a.clone())]);
+            assert_eq!(one(None, Some(&b)), [(Way::Only, b.clone())]);
+            assert_eq!(one(None, None), []);
+        }
+    }
+
+    #[test]
+    fn takes_the_other_address_if_the_first_does_not_answer() {
+        let (inside, outside) = (StandIn::start(), StandIn::start());
+        let both = home(&inside.address(), &outside.address());
+        assert_eq!(check(&both.ways(true), TOKEN), Ok(Way::Inside));
+        let gone = home(&nobody(), &outside.address());
+        assert_eq!(check(&gone.ways(true), TOKEN), Ok(Way::Outside));
+        let silent = Silent::new();
+        let before = Instant::now();
+        let ways = home(&silent.address(), &outside.address()).ways(true);
+        assert_eq!(check(&ways, TOKEN), Ok(Way::Outside));
+        assert!(
+            before.elapsed() < Duration::from_secs(4),
+            "without a long wait"
+        );
+        let (a, b) = (nobody(), nobody());
+        let both = format!("{a} or {b}");
+        let result = check(&home(&a, &b).ways(true), TOKEN);
+        assert_eq!(result, Err(Failure::Unreachable(both)));
+    }
+
+    #[test]
+    fn a_stranger_gets_nothing() {
+        let (inside, outside) = (Silent::new(), StandIn::start());
+        let ways = home(&inside.address(), &outside.address()).ways(false);
+        assert_eq!(check(&ways, TOKEN), Ok(Way::Elsewhere));
+        assert!(!inside.has_visitors());
+        // It is the same Home Assistant, so it would not accept the token there either.
+        let (inside, outside) = (StandIn::start(), Silent::new());
+        let ways = home(&inside.address(), &outside.address()).ways(true);
+        assert_eq!(check(&ways, "wrong"), Err(Failure::Refused));
+        assert!(!outside.has_visitors());
+    }
+
+    #[test]
+    fn a_sentence_goes_out_only_once() {
+        let (inside, outside) = (StandIn::start(), StandIn::start());
+        let ask = |inside: &str, sentence: &str| {
+            let (tx, rx) = channel();
+            let request = Request {
+                ways: home(inside, &outside.address()).ways(true),
+                conversation: None,
+                sentence: sentence.into(),
+            };
+            let token = || Some(TOKEN.to_string());
+            let _asking = Asking::new(request, token, move |event| {
+                let _ = tx.send(event);
+            });
+            rx.iter().last().unwrap()
+        };
+        let lost = ask(&inside.address(), "hang up");
+        assert_eq!(lost, Event::Failed(Failure::Lost));
+        assert_eq!(inside.heard().len(), 1);
+        assert!(outside.heard().is_empty(), "the light may be on already");
+        let answer = ask(&nobody(), "Wie spät ist es?");
+        assert_eq!(answer, Event::Done("Es ist 17:54".into()));
+        assert_eq!(outside.heard().len(), 1);
     }
 
     #[test]
@@ -736,8 +1133,11 @@ mod tests {
             (State::Bad(Failure::Offline), true),
             (State::Bad(Failure::Refused), false),
             (State::Trying, false),
-            (State::Good, false),
-            (State::NoAddress, false),
+            (State::Good(Way::Only), false),
+            // The network may be another one by now.
+            (State::Good(Way::Inside), true),
+            (State::Good(Way::Elsewhere), true),
+            (State::NoAddress("ha local".into()), false),
         ] {
             assert_eq!(state.is_worth_another_try(), again, "{state:?}");
         }
@@ -749,15 +1149,34 @@ mod tests {
             (
                 State::default(),
                 Light::Off,
-                "Enter both, and ⌘H asks your Home Assistant.",
+                "Enter an address and the token, and ⌘H asks your Home Assistant. One address is enough.",
             ),
             (State::Trying, Light::Off, "Connecting…"),
             (
-                State::Good,
+                State::Good(Way::Inside),
+                Light::Good,
+                "Connected at home\u{2028}Go to the terminal, press ⌘H and type what you want, for example \"Turn on the light in the kitchen\". In other networks Crust uses the external address.",
+            ),
+            (
+                State::Good(Way::Outside),
+                Light::Good,
+                "Connected through the external address\u{2028}The internal one does not work here.",
+            ),
+            (
+                State::Good(Way::Elsewhere),
+                Light::Good,
+                "Connected through the external address\u{2028}Crust does not know this network.",
+            ),
+            (
+                State::Good(Way::Only),
                 Light::Good,
                 "Connected\u{2028}Go to the terminal, press ⌘H and type what you want, for example \"Turn on the light in the kitchen\". Return sends it, and the answer appears right there.",
             ),
-            (State::NoAddress, Light::Bad, "This is not an address."),
+            (
+                State::NoAddress("ha local".into()),
+                Light::Bad,
+                "\"ha local\" is not an address.",
+            ),
             (State::NoToken, Light::Bad, "This is not a token."),
             (
                 State::Bad(Failure::Refused),

@@ -2,6 +2,17 @@
 
 What is new in Crust, latest version first. The downloads are on the [releases page](https://github.com/orangecoding/crust/releases).
 
+## 2.6.0 (2026-12-30)
+
+### New
+
+- Two addresses for Home Assistant, an internal and an external one. At home Crust uses the internal one, everywhere else the external one, and it recognizes your network by its router. If the internal address doesn't answer, it takes the external one. One address is still enough, and the one you have stays as the internal one.
+- A mark next to each address in the settings shows whether the connection works. Point at it to see why not.
+
+### Changed
+
+- With both addresses, the internal one is never tried in a network Crust doesn't know. Somebody else could have that address there, and would get your token. "I Am at Home" in the settings tells Crust that a network is yours.
+
 ## 2.5.0 (2026-12-30)
 
 ### New

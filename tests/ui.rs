@@ -18,7 +18,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::TermMode;
 use crust::app::{app, try_app};
 use crust::config::Animation;
-use crust::home::{Failure, State};
+use crust::home::{Failure, State, Way};
 use crust::hotkey::Hotkey;
 use crust::install::Installed;
 use crust::limits::Assistant;
@@ -1397,10 +1397,6 @@ fn script(folder: &std::path::Path) {
     assert!(main_do(ends_with_prompt), "half a command is not offered");
 
     println!("asking");
-    let has_field = || {
-        let first = main_window().firstResponder();
-        first.is_some_and(|f| f.downcast_ref::<NSTextView>().is_some())
-    };
     let picture = |name: &str| {
         pause(150);
         main_do(|| save(&ask_line(), folder, name));
@@ -1644,287 +1640,7 @@ fn script(folder: &std::path::Path) {
     conversation();
     secure_input();
 
-    println!("home assistant");
-    let server = StandIn::start();
-    let address = server.address();
-    let ns_app = || NSApplication::sharedApplication(mtm());
-    main_do(|| command(H, "h"));
-    wait("without Home Assistant, Command-H hides Crust", || {
-        ns_app().isHidden()
-    });
-    show_again();
-    wait("and back", || {
-        main_window().isKeyWindow() && main_window().alphaValue() == 1.0
-    });
-    main_do(|| app().set_home_server(&address));
-    main_do(|| app().set_home_token("wrong"));
-    wait("a wrong token is noticed", || {
-        app().home_state() == State::Bad(Failure::Refused)
-    });
-    main_do(|| app().set_home_token(TOKEN));
-    let is_good = || app().home_state() == State::Good;
-    wait("the right one is accepted", is_good);
-
-    main_do(|| app().open_settings(Some(Page::Home)));
-    wait("the settings have a tab for it", || {
-        settings().is_some_and(|w| w.isKeyWindow() && w.title().to_string() == "Home Assistant")
-    });
-    let is_saved = || {
-        let field: Retained<NSTextField> = control(sel!(homeTokenChanged:));
-        let shown = field.stringValue().to_string();
-        assert_eq!(shown, "·".repeat(16), "never the token itself");
-        app().settings().home_token && app().vault().read().as_deref() == Some(TOKEN)
-    };
-    main_do(|| {
-        let token: Retained<NSTextField> = control(sel!(homeTokenChanged:));
-        settings().unwrap().makeFirstResponder(Some(&token));
-        settings().unwrap().makeFirstResponder(None);
-    });
-    assert!(main_do(is_saved), "looking at the token does not change it");
-    main_do(|| app().set_home_token(""));
-    main_do(|| {
-        let token: Retained<NSTextField> = control(sel!(homeTokenChanged:));
-        settings().unwrap().makeFirstResponder(Some(&token));
-        let editor = settings().unwrap().firstResponder().unwrap();
-        let none = NSRange::new(NSNotFound as usize, 0);
-        let editor = editor.downcast::<NSTextView>().unwrap();
-        unsafe { editor.insertText_replacementRange(&NSString::from_str(TOKEN), none) };
-    });
-    wait("a pasted token is tried immediately", is_good);
-    assert!(main_do(is_saved), "and saved");
-    let enter = |text: &str| {
-        let field: Retained<NSTextField> = control(sel!(homeServerChanged:));
-        field.setStringValue(&NSString::from_str(text));
-        unsafe { field.sendAction_to(field.action(), field.target().as_deref()) };
-        field.stringValue().to_string()
-    };
-    assert_eq!(main_do(|| enter("ha local")), "ha local");
-    assert_eq!(main_do(|| app().home_state()), State::NoAddress);
-    assert_eq!(main_do(|| app().settings().home_server.clone()), address);
-    let typed = format!("{address}/lovelace/0");
-    assert_eq!(main_do(|| enter(&typed)), address);
-    wait("connected again", is_good);
-    main_do(|| unsafe { control::<NSButton>(sel!(createToken:)).performClick(None) });
-    let opened = OPENED.lock().unwrap().last().cloned();
-    assert_eq!(opened, Some(format!("{address}/profile/security")));
-    pause(300);
-    main_do(|| {
-        let whole = unsafe { settings().unwrap().contentView().unwrap().superview() };
-        save(&whole.unwrap(), folder, "home-5");
-    });
-    main_do(|| {
-        let all = controls()
-            .into_iter()
-            .filter_map(|v| v.downcast::<NSButton>().ok());
-        let help: Vec<_> = all
-            .filter(|b| b.action() == Some(sel!(explainHome:)))
-            .collect();
-        let [text, mark] = &help[..] else {
-            panic!("a text and a question mark")
-        };
-        assert_eq!(text.title().to_string(), "How to configure");
-        let page = unsafe { mark.superview() }.unwrap().bounds().size;
-        let (text_at, at) = (text.frame(), mark.frame());
-        assert!(at.max().x > page.width - 30.0 && at.max().y > page.height - 20.0);
-        assert!(text_at.max().x <= at.origin.x, "the text is next to it");
-        unsafe { text.performClick(None) };
-    });
-    let help = || window_with("Set as preferred");
-    wait("the question mark explains what it needs", || {
-        help().is_some()
-    });
-    let pages = [
-        (sel!(openAssistants:), "assistants"),
-        (sel!(openExposed:), "expose?assistants=conversation"),
-    ];
-    for (action, page) in pages {
-        main_do(|| {
-            let views = all_views(&help().unwrap().contentView().unwrap());
-            let mut buttons = views
-                .into_iter()
-                .filter_map(|v| v.downcast::<NSButton>().ok());
-            let button = buttons.find(|b| b.action() == Some(action)).unwrap();
-            unsafe { button.performClick(None) };
-        });
-        let opened = OPENED.lock().unwrap().last().cloned();
-        let wanted = format!("{address}/config/voice-assistants/{page}");
-        assert_eq!(opened, Some(wanted));
-    }
-    pause(300);
-    main_do(|| {
-        let shown = help().unwrap().contentView().unwrap();
-        let shown = shown.downcast::<NSScrollView>().unwrap();
-        save(&shown.documentView().unwrap(), folder, "home-6");
-        save(&shown, folder, "home-7");
-        help().unwrap().close();
-        settings().unwrap().makeKeyWindow();
-    });
-    main_do(|| command(W, "w"));
-    wait("closed", || !settings().is_some_and(|w| w.isVisible()));
-    main_do(|| main_window().makeKeyAndOrderFront(None));
-
-    let picture = |name: &str| {
-        pause(150);
-        main_do(|| save(&home_line(), folder, name));
-    };
-    let is_ready = || !home_line().isHidden() && has_field();
-    let say = |text: &str| {
-        main_do(|| type_question(text));
-        press(RETURN, "\r");
-    };
-    run_line("clear; echo un'touched'");
-    wait("something on the screen", || screen().contains("untouched"));
-    let before = main_do(screen);
-    let rows = main_do(|| app().view().grid_size().rows);
-    main_do(|| command(H, "h"));
-    wait("Command-H opens a line below the terminal", is_ready);
-    assert_eq!(main_do(|| app().view().grid_size().rows), rows);
-    picture("home-1");
-    say("Wie spät ist es?");
-    let clock = ("Wie spät ist es?".to_string(), "Es ist 17:54".to_string());
-    wait("Home Assistant answers", || {
-        turns() == [clock.clone()] && is_ready()
-    });
-    assert_eq!(main_do(screen), before, "the terminal notices nothing");
-    say("pieces");
-    wait("an answer in pieces, and the field is back", || {
-        turns().len() == 2 && is_ready()
-    });
-    assert_eq!(main_do(turns)[1].1, "Im Flur ist es an.");
-    let heard = server.heard();
-    assert!(!heard[0].contains("conversation_id"));
-    assert!(heard[1].contains(r#""conversation_id":"conv-1""#));
-    picture("home-3");
-    press(UP, "\u{f700}");
-    press(UP, "\u{f700}");
-    assert_eq!(main_do(sentence).as_deref(), Some("Wie spät ist es?"));
-    press(DOWN, "\u{f701}");
-    press(DOWN, "\u{f701}");
-    assert_eq!(main_do(sentence).as_deref(), Some(""));
-    say("error");
-    wait("a reason instead of an answer", || {
-        turns().len() == 3 && is_ready()
-    });
-    assert_eq!(main_do(turns)[2].1, "Unexpected error");
-    assert_eq!(main_do(sentence).as_deref(), Some("error"));
-    picture("home-4");
-    main_do(|| command(H, "h"));
-    assert!(main_do(is_ready), "Command-H does not close a sentence");
-    press_command(N, "n");
-    wait("Command-N begins a new conversation", || {
-        turns().is_empty() && sentence().as_deref() == Some("error") && is_ready()
-    });
-
-    let is_waiting = || app().home_line().chat(|c| c.waiting.is_some()) == Some(true);
-    main_do(|| command(0, "a"));
-    say("slow");
-    wait("it takes a while", is_waiting);
-    pause(600);
-    picture("home-2");
-    press(ESCAPE, "\u{1b}");
-    wait("Escape stops waiting and gives the sentence back", || {
-        !is_waiting() && sentence().as_deref() == Some("slow") && is_ready()
-    });
-    pause(2500);
-    assert!(
-        main_do(turns).is_empty(),
-        "the late answer shows up nowhere"
-    );
-    press(RETURN, "\r");
-    main_do(|| command(T, "t"));
-    wait("a second tab without the line", || {
-        tabs() == (1, 2) && home_line().isHidden() && !has_field()
-    });
-    main_do(|| command(H, "h"));
-    wait("it has its own", || is_ready() && turns().is_empty());
-    say("slow");
-    wait("it waits as well", is_waiting);
-    // Closed any earlier, nothing would be sent at all.
-    let is_slow = |m: &String| m.contains(r#""slow""#);
-    wait("Home Assistant has heard it", || {
-        server.heard().into_iter().filter(is_slow).count() == 3
-    });
-    main_do(|| command(W, "w"));
-    wait("back in the first tab", || {
-        tabs() == (0, 1) && !home_line().isHidden()
-    });
-    wait("its answer has come, or comes now", || {
-        turns() == [("slow".into(), "That took a while".into())] && is_ready()
-    });
-    pause(2300);
-    assert_eq!(main_do(turns).len(), 1, "nothing from the closed tab");
-    assert_eq!(server.finished(), 3, "Home Assistant has done all of it");
-
-    // The keyboard stays where the user has put it, or a command would end up in the line.
-    let has_terminal = || {
-        let first = main_window().firstResponder().unwrap();
-        first.downcast_ref::<NSView>() == Some(&part("CrustTerminalView"))
-    };
-    for in_line in [false, true] {
-        main_do(|| {
-            main_window().makeFirstResponder(Some(&part("CrustTerminalView")));
-            if in_line {
-                command(H, "h");
-            }
-        });
-        let is_kept = || !home_line().isHidden() && has_terminal() != in_line;
-        assert!(main_do(is_kept));
-        main_do(|| command(T, "t"));
-        wait("another tab", || tabs() == (1, 2) && has_terminal());
-        run_line("sleep 1; exit");
-        main_do(|| command(18, "1"));
-        wait("the keyboard is where it was", || {
-            tabs() == (0, 2) && is_kept()
-        });
-        wait("the other tab ends by itself", || tabs() == (0, 1));
-        assert!(main_do(is_kept), "and changes nothing");
-    }
-
-    let open = || (!ask_line().isHidden(), !home_line().isHidden());
-    main_do(|| command(K, "k"));
-    wait("Command-K takes the place", || {
-        open() == (true, false) && phase() == Some(Phase::Asking) && has_field()
-    });
-    main_do(|| command(H, "h"));
-    wait("and Command-H takes it back", || {
-        open() == (false, true) && phase().is_none() && is_ready()
-    });
-    press(ESCAPE, "\u{1b}");
-    wait("Escape gives the keyboard to the terminal", || {
-        let first = main_window().firstResponder().unwrap();
-        open() == (false, false)
-            && first.downcast_ref::<NSView>() == Some(&part("CrustTerminalView"))
-    });
-    run_line("clear; sleep 4");
-    wait("a program is running", || {
-        app().active().unwrap().running().as_deref() == Some("sleep")
-    });
-    main_do(|| command(H, "h"));
-    wait("the conversation is still there", || {
-        is_ready() && turns().len() == 1
-    });
-    say("Wie spät ist es?");
-    wait("and goes on while a program runs", || {
-        turns().last() == Some(&clock)
-            && app().active().unwrap().running().as_deref() == Some("sleep")
-    });
-    main_do(|| {
-        app().set_home_server("");
-        app().set_home_token("");
-    });
-    wait("without a server the line is gone", || {
-        home_line().isHidden() && app().home_state() == State::Empty
-    });
-    assert_eq!(main_do(|| app().vault().read()), None);
-    main_do(|| command(H, "h"));
-    wait("and Command-H hides Crust again", || ns_app().isHidden());
-    show_again();
-    wait("shown for the rest", || {
-        main_window().isKeyWindow() && main_window().alphaValue() == 1.0
-    });
-    wait("the program is done", || {
-        app().active().unwrap().running().is_none()
-    });
+    home_assistant(folder);
 
     println!("pods");
     let picture = |name: &str| {
@@ -2317,7 +2033,7 @@ fn script(folder: &std::path::Path) {
     });
     picture("tour-2");
     main_do(|| {
-        let is_ready = matches!(app().home_state(), State::Good);
+        let is_ready = matches!(app().home_state(), State::Good(_));
         assert_ne!(is_ready, card().contains("Once this is set up"));
     });
     press_command(H, "h");
@@ -2896,6 +2612,418 @@ fn script(folder: &std::path::Path) {
 }
 
 type Clipboard = Vec<Vec<(String, Vec<u8>)>>;
+
+/// Whether somebody could type into a line now.
+fn has_field() -> bool {
+    let first = main_window().firstResponder();
+    first.is_some_and(|f| f.downcast_ref::<NSTextView>().is_some())
+}
+
+/// Talks to a Home Assistant that is not one.
+fn home_assistant(folder: &std::path::Path) {
+    println!("home assistant");
+    let server = StandIn::start();
+    let address = server.address();
+    let ns_app = || NSApplication::sharedApplication(mtm());
+    main_do(|| command(H, "h"));
+    wait("without Home Assistant, Command-H hides Crust", || {
+        ns_app().isHidden()
+    });
+    show_again();
+    wait("and back", || {
+        main_window().isKeyWindow() && main_window().alphaValue() == 1.0
+    });
+    main_do(|| app().set_home_servers(&address, ""));
+    main_do(|| app().set_home_token("wrong"));
+    wait("a wrong token is noticed", || {
+        app().home_state() == State::Bad(Failure::Refused)
+    });
+    main_do(|| app().set_home_token(TOKEN));
+    let is_good = || matches!(app().home_state(), State::Good(_));
+    wait("the right one is accepted", is_good);
+
+    main_do(|| app().open_settings(Some(Page::Home)));
+    wait("the settings have a tab for it", || {
+        settings().is_some_and(|w| w.isKeyWindow() && w.title().to_string() == "Home Assistant")
+    });
+    let is_saved = || {
+        let field: Retained<NSTextField> = control(sel!(homeTokenChanged:));
+        let shown = field.stringValue().to_string();
+        assert_eq!(shown, "·".repeat(16), "never the token itself");
+        app().settings().home_token && app().vault().read().as_deref() == Some(TOKEN)
+    };
+    main_do(|| {
+        let token: Retained<NSTextField> = control(sel!(homeTokenChanged:));
+        settings().unwrap().makeFirstResponder(Some(&token));
+        settings().unwrap().makeFirstResponder(None);
+    });
+    assert!(main_do(is_saved), "looking at the token does not change it");
+    main_do(|| app().set_home_token(""));
+    main_do(|| {
+        let token: Retained<NSTextField> = control(sel!(homeTokenChanged:));
+        settings().unwrap().makeFirstResponder(Some(&token));
+        let editor = settings().unwrap().firstResponder().unwrap();
+        let none = NSRange::new(NSNotFound as usize, 0);
+        let editor = editor.downcast::<NSTextView>().unwrap();
+        unsafe { editor.insertText_replacementRange(&NSString::from_str(TOKEN), none) };
+    });
+    wait("a pasted token is tried immediately", is_good);
+    assert!(main_do(is_saved), "and saved");
+    let enter = |text: &str| {
+        let field: Retained<NSTextField> = control(sel!(homeServerChanged:));
+        field.setStringValue(&NSString::from_str(text));
+        unsafe { field.sendAction_to(field.action(), field.target().as_deref()) };
+        field.stringValue().to_string()
+    };
+    assert_eq!(main_do(|| enter("ha local")), "ha local");
+    let no_address = State::NoAddress("ha local".into());
+    assert_eq!(main_do(|| app().home_state()), no_address);
+    assert_eq!(main_do(|| app().settings().home_server.clone()), address);
+    let typed = format!("{address}/lovelace/0");
+    assert_eq!(main_do(|| enter(&typed)), address);
+    wait("connected again", is_good);
+    two_addresses(folder, &address);
+    main_do(|| unsafe { control::<NSButton>(sel!(createToken:)).performClick(None) });
+    let opened = OPENED.lock().unwrap().last().cloned();
+    assert_eq!(opened, Some(format!("{address}/profile/security")));
+    pause(300);
+    main_do(|| {
+        let whole = unsafe { settings().unwrap().contentView().unwrap().superview() };
+        save(&whole.unwrap(), folder, "home-5");
+    });
+    main_do(|| {
+        let all = controls()
+            .into_iter()
+            .filter_map(|v| v.downcast::<NSButton>().ok());
+        let help: Vec<_> = all
+            .filter(|b| b.action() == Some(sel!(explainHome:)))
+            .collect();
+        let [text, mark] = &help[..] else {
+            panic!("a text and a question mark")
+        };
+        assert_eq!(text.title().to_string(), "How to configure");
+        let page = unsafe { mark.superview() }.unwrap().bounds().size;
+        let (text_at, at) = (text.frame(), mark.frame());
+        assert!(at.max().x > page.width - 30.0 && at.max().y > page.height - 20.0);
+        assert!(text_at.max().x <= at.origin.x, "the text is next to it");
+        unsafe { text.performClick(None) };
+    });
+    let help = || window_with("Set as preferred");
+    wait("the question mark explains what it needs", || {
+        help().is_some()
+    });
+    let pages = [
+        (sel!(openAssistants:), "assistants"),
+        (sel!(openExposed:), "expose?assistants=conversation"),
+    ];
+    for (action, page) in pages {
+        main_do(|| {
+            let views = all_views(&help().unwrap().contentView().unwrap());
+            let mut buttons = views
+                .into_iter()
+                .filter_map(|v| v.downcast::<NSButton>().ok());
+            let button = buttons.find(|b| b.action() == Some(action)).unwrap();
+            unsafe { button.performClick(None) };
+        });
+        let opened = OPENED.lock().unwrap().last().cloned();
+        let wanted = format!("{address}/config/voice-assistants/{page}");
+        assert_eq!(opened, Some(wanted));
+    }
+    pause(300);
+    main_do(|| {
+        let shown = help().unwrap().contentView().unwrap();
+        let shown = shown.downcast::<NSScrollView>().unwrap();
+        save(&shown.documentView().unwrap(), folder, "home-6");
+        save(&shown, folder, "home-7");
+        help().unwrap().close();
+        settings().unwrap().makeKeyWindow();
+    });
+    main_do(|| command(W, "w"));
+    wait("closed", || !settings().is_some_and(|w| w.isVisible()));
+    main_do(|| main_window().makeKeyAndOrderFront(None));
+
+    let picture = |name: &str| {
+        pause(150);
+        main_do(|| save(&home_line(), folder, name));
+    };
+    let is_ready = || !home_line().isHidden() && has_field();
+    let say = |text: &str| {
+        main_do(|| type_question(text));
+        press(RETURN, "\r");
+    };
+    run_line("clear; echo un'touched'");
+    wait("something on the screen", || screen().contains("untouched"));
+    let before = main_do(screen);
+    let rows = main_do(|| app().view().grid_size().rows);
+    main_do(|| command(H, "h"));
+    wait("Command-H opens a line below the terminal", is_ready);
+    assert_eq!(main_do(|| app().view().grid_size().rows), rows);
+    picture("home-1");
+    say("Wie spät ist es?");
+    let clock = ("Wie spät ist es?".to_string(), "Es ist 17:54".to_string());
+    wait("Home Assistant answers", || {
+        turns() == [clock.clone()] && is_ready()
+    });
+    assert_eq!(main_do(screen), before, "the terminal notices nothing");
+    say("pieces");
+    wait("an answer in pieces, and the field is back", || {
+        turns().len() == 2 && is_ready()
+    });
+    assert_eq!(main_do(turns)[1].1, "Im Flur ist es an.");
+    let heard = server.heard();
+    assert!(!heard[0].contains("conversation_id"));
+    assert!(heard[1].contains(r#""conversation_id":"conv-1""#));
+    picture("home-3");
+    press(UP, "\u{f700}");
+    press(UP, "\u{f700}");
+    assert_eq!(main_do(sentence).as_deref(), Some("Wie spät ist es?"));
+    press(DOWN, "\u{f701}");
+    press(DOWN, "\u{f701}");
+    assert_eq!(main_do(sentence).as_deref(), Some(""));
+    say("error");
+    wait("a reason instead of an answer", || {
+        turns().len() == 3 && is_ready()
+    });
+    assert_eq!(main_do(turns)[2].1, "Unexpected error");
+    assert_eq!(main_do(sentence).as_deref(), Some("error"));
+    picture("home-4");
+    main_do(|| command(H, "h"));
+    assert!(main_do(is_ready), "Command-H does not close a sentence");
+    press_command(N, "n");
+    wait("Command-N begins a new conversation", || {
+        turns().is_empty() && sentence().as_deref() == Some("error") && is_ready()
+    });
+
+    let is_waiting = || app().home_line().chat(|c| c.waiting.is_some()) == Some(true);
+    main_do(|| command(0, "a"));
+    say("slow");
+    wait("it takes a while", is_waiting);
+    pause(600);
+    picture("home-2");
+    press(ESCAPE, "\u{1b}");
+    wait("Escape stops waiting and gives the sentence back", || {
+        !is_waiting() && sentence().as_deref() == Some("slow") && is_ready()
+    });
+    pause(2500);
+    assert!(
+        main_do(turns).is_empty(),
+        "the late answer shows up nowhere"
+    );
+    press(RETURN, "\r");
+    main_do(|| command(T, "t"));
+    wait("a second tab without the line", || {
+        tabs() == (1, 2) && home_line().isHidden() && !has_field()
+    });
+    main_do(|| command(H, "h"));
+    wait("it has its own", || is_ready() && turns().is_empty());
+    say("slow");
+    wait("it waits as well", is_waiting);
+    // Closed any earlier, nothing would be sent at all.
+    let is_slow = |m: &String| m.contains(r#""slow""#);
+    wait("Home Assistant has heard it", || {
+        server.heard().into_iter().filter(is_slow).count() == 3
+    });
+    main_do(|| command(W, "w"));
+    wait("back in the first tab", || {
+        tabs() == (0, 1) && !home_line().isHidden()
+    });
+    wait("its answer has come, or comes now", || {
+        turns() == [("slow".into(), "That took a while".into())] && is_ready()
+    });
+    pause(2300);
+    assert_eq!(main_do(turns).len(), 1, "nothing from the closed tab");
+    assert_eq!(server.finished(), 3, "Home Assistant has done all of it");
+
+    // The keyboard stays where the user has put it, or a command would end up in the line.
+    let has_terminal = || {
+        let first = main_window().firstResponder().unwrap();
+        first.downcast_ref::<NSView>() == Some(&part("CrustTerminalView"))
+    };
+    for in_line in [false, true] {
+        main_do(|| {
+            main_window().makeFirstResponder(Some(&part("CrustTerminalView")));
+            if in_line {
+                command(H, "h");
+            }
+        });
+        let is_kept = || !home_line().isHidden() && has_terminal() != in_line;
+        assert!(main_do(is_kept));
+        main_do(|| command(T, "t"));
+        wait("another tab", || tabs() == (1, 2) && has_terminal());
+        run_line("sleep 1; exit");
+        main_do(|| command(18, "1"));
+        wait("the keyboard is where it was", || {
+            tabs() == (0, 2) && is_kept()
+        });
+        wait("the other tab ends by itself", || tabs() == (0, 1));
+        assert!(main_do(is_kept), "and changes nothing");
+    }
+
+    let open = || (!ask_line().isHidden(), !home_line().isHidden());
+    main_do(|| command(K, "k"));
+    wait("Command-K takes the place", || {
+        open() == (true, false) && phase() == Some(Phase::Asking) && has_field()
+    });
+    main_do(|| command(H, "h"));
+    wait("and Command-H takes it back", || {
+        open() == (false, true) && phase().is_none() && is_ready()
+    });
+    press(ESCAPE, "\u{1b}");
+    wait("Escape gives the keyboard to the terminal", || {
+        let first = main_window().firstResponder().unwrap();
+        open() == (false, false)
+            && first.downcast_ref::<NSView>() == Some(&part("CrustTerminalView"))
+    });
+    run_line("clear; sleep 4");
+    wait("a program is running", || {
+        app().active().unwrap().running().as_deref() == Some("sleep")
+    });
+    main_do(|| command(H, "h"));
+    wait("the conversation is still there", || {
+        is_ready() && turns().len() == 1
+    });
+    say("Wie spät ist es?");
+    wait("and goes on while a program runs", || {
+        turns().last() == Some(&clock)
+            && app().active().unwrap().running().as_deref() == Some("sleep")
+    });
+    let (before, other) = (server.heard().len(), StandIn::start());
+    main_do(|| {
+        app().change(|s| {
+            s.home_outside = other.address();
+            s.home_networks.clear();
+        });
+    });
+    say("Wie spät ist es?");
+    wait("from elsewhere a sentence takes the other address", || {
+        other.heard().len() == 1 && turns().len() == 3 && is_ready()
+    });
+    assert_eq!(server.heard().len(), before);
+    main_do(|| {
+        app().set_home_servers("", "");
+        app().set_home_token("");
+    });
+    wait("without a server the line is gone", || {
+        home_line().isHidden() && app().home_state() == State::Empty
+    });
+    assert_eq!(main_do(|| app().vault().read()), None);
+    main_do(|| command(H, "h"));
+    wait("and Command-H hides Crust again", || ns_app().isHidden());
+    show_again();
+    wait("shown for the rest", || {
+        main_window().isKeyWindow() && main_window().alphaValue() == 1.0
+    });
+    wait("the program is done", || {
+        app().active().unwrap().running().is_none()
+    });
+}
+
+/// One address for the network at home, and one for all others.
+fn two_addresses(folder: &std::path::Path, address: &str) {
+    let Some(router) = crust::network::router() else {
+        println!("  no network here, so there is nothing to tell apart");
+        return;
+    };
+    let other = StandIn::start();
+    let enter = |action: Sel, text: &str| {
+        let field: Retained<NSTextField> = control(action);
+        field.setStringValue(&NSString::from_str(text));
+        unsafe { field.sendAction_to(field.action(), field.target().as_deref()) };
+        field.stringValue().to_string()
+    };
+    let by = |way: Way| app().home_state() == State::Good(way);
+    let networks = || app().settings().home_networks.clone();
+    // The marks as they can be seen, from top to bottom.
+    let marks = || {
+        let marks = controls().into_iter().filter(|v| {
+            let name = v.identifier().map(|i| i.to_string());
+            name.as_deref() == Some("HomeMark")
+        });
+        let shown = marks.map(|v| match v.isHidden() {
+            true => String::new(),
+            false => {
+                let text = v.downcast_ref::<NSTextField>().unwrap().stringValue();
+                text.to_string().trim().to_string()
+            }
+        });
+        shown.collect::<Vec<_>>()
+    };
+    let asks = || !control::<NSButton>(sel!(homeIsHere:)).isHidden();
+    let picture = |name: &str| {
+        pause(300);
+        main_do(|| {
+            let whole = unsafe { settings().unwrap().contentView().unwrap().superview() };
+            save(&whole.unwrap(), folder, name);
+        });
+    };
+    assert!(main_do(|| by(Way::Only)));
+    let known = main_do(networks);
+    assert_eq!(known, std::slice::from_ref(&router), "it has worked here");
+    assert_eq!(main_do(marks), ["●", ""]);
+
+    let outside = other.address();
+    main_do(|| enter(sel!(homeOutsideChanged:), &outside));
+    wait("at home it takes the address for that", || by(Way::Inside));
+    wait("and both are good", || marks() == ["●", "●"]);
+    assert!(!main_do(asks));
+    picture("home-8");
+    let strange = "0:0:0:0:0:1".to_string();
+    main_do(|| {
+        app().change(|s| s.home_networks = vec![strange.clone()]);
+        app().check_home();
+    });
+    wait("in a strange network it takes the other one", || {
+        by(Way::Elsewhere) && asks()
+    });
+    wait("and leaves the first alone", || marks() == ["○", "●"]);
+    picture("home-9");
+    main_do(|| unsafe { control::<NSButton>(sel!(homeIsHere:)).performClick(None) });
+    wait("unless somebody says that this is home", || {
+        by(Way::Inside) && !asks()
+    });
+    wait("then both are good again", || marks() == ["●", "●"]);
+    assert_eq!(main_do(networks), [strange, router]);
+
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone = format!("http://{}", nobody.local_addr().unwrap());
+    drop(nobody);
+    main_do(|| enter(sel!(homeServerChanged:), &gone));
+    wait("it helps if nobody answers at home", || by(Way::Outside));
+    assert_eq!(main_do(marks), ["✕", "●"]);
+    picture("home-10");
+    // macOS may just be asking whether Crust may use the local network.
+    main_do(|| app().check_home());
+    pause(1500);
+    assert!(main_do(|| by(Way::Outside)), "it is tried again here");
+    assert_eq!(main_do(marks), ["✕", "●"]);
+    let forgotten = main_do(networks).is_empty();
+    assert!(forgotten, "the networks belonged to the old address");
+    let shown = main_do(|| enter(sel!(homeOutsideChanged:), "ha local"));
+    assert_eq!(shown, "ha local", "to be corrected");
+    let state = main_do(|| app().home_state());
+    assert_eq!(state, State::NoAddress("ha local".into()));
+    assert_eq!(main_do(marks), ["", "✕"]);
+    assert_eq!(main_do(|| app().settings().home_outside.clone()), outside);
+    main_do(|| {
+        enter(sel!(homeOutsideChanged:), "");
+        enter(sel!(homeServerChanged:), address);
+    });
+    wait("one is enough", || by(Way::Only));
+    assert_eq!(main_do(marks), ["●", ""]);
+
+    main_do(|| {
+        app().change(|s| {
+            s.home_outside = outside;
+            s.home_networks.clear();
+        });
+        app().set_home_token(TOKEN);
+    });
+    wait("whoever has just typed the token is at home", || {
+        by(Way::Inside)
+    });
+    main_do(|| enter(sel!(homeOutsideChanged:), ""));
+    wait("one again", || by(Way::Only));
+}
 
 /// Tells about a new version, and installs it if it can.
 fn new_version(folder: &std::path::Path) {

@@ -2,7 +2,7 @@
 
 use objc2_foundation::{NSString, NSUserDefaults};
 
-use crate::home::Address;
+use crate::home::{Address, Home};
 use crate::hotkey::Hotkey;
 use crate::limits::Assistant;
 use crate::profile::Profile;
@@ -90,8 +90,12 @@ pub struct Settings {
     pub claude_path: String,
     /// The same for Codex.
     pub codex_path: String,
-    /// The address of Home Assistant. Empty for none.
+    /// The address of Home Assistant in the network at home. Empty for none.
     pub home_server: String,
+    /// The one from everywhere else. Empty for none.
+    pub home_outside: String,
+    /// Where the first one works, see `network::router`.
+    pub home_networks: Vec<String>,
     /// Whether there is a token for it in the keychain.
     pub home_token: bool,
     pub dock_icon: bool,
@@ -132,6 +136,8 @@ impl Default for Settings {
             claude_path: String::new(),
             codex_path: String::new(),
             home_server: String::new(),
+            home_outside: String::new(),
+            home_networks: Vec::new(),
             home_token: false,
             dock_icon: true,
             start_at_login: true,
@@ -206,8 +212,17 @@ impl Settings {
     }
 
     /// Whom Command-H asks, once there is all it takes.
-    pub fn home(&self) -> Option<Address> {
-        Address::parse(&self.home_server).filter(|_| self.home_token)
+    pub fn home(&self) -> Option<Home> {
+        let home = Home {
+            inside: Address::parse(&self.home_server),
+            outside: Address::parse(&self.home_outside),
+        };
+        Some(home).filter(|h| self.home_token && *h != Home::default())
+    }
+
+    /// Whether this is the network at home, as far as Crust knows.
+    pub fn is_at_home(&self, router: Option<&str>) -> bool {
+        router.is_some_and(|router| self.home_networks.iter().any(|n| n == router))
     }
 
     /// Applies whatever a profile specifies and keeps the rest.
@@ -267,6 +282,11 @@ impl Settings {
             claude_path: path(prefs, "claudePath"),
             codex_path: path(prefs, "codexPath"),
             home_server: path(prefs, "homeAssistantServer"),
+            home_outside: path(prefs, "homeAssistantOutside"),
+            home_networks: {
+                let all = path(prefs, "homeAssistantNetworks");
+                all.split_whitespace().map(String::from).collect()
+            },
             home_token: number("homeAssistantToken").is_some_and(|v| v != 0.0),
             dock_icon: switch("dockIcon"),
             start_at_login: switch("startAtLogin"),
@@ -300,6 +320,8 @@ impl Settings {
             ("claudePath", &self.claude_path),
             ("codexPath", &self.codex_path),
             ("homeAssistantServer", &self.home_server),
+            ("homeAssistantOutside", &self.home_outside),
+            ("homeAssistantNetworks", &self.home_networks.join(" ")),
         ] {
             match path.as_str() {
                 "" => prefs.removeObjectForKey(&NSString::from_str(key)),
@@ -382,6 +404,8 @@ mod tests {
             claude_path: "~/claude-vm.sh".into(),
             codex_path: "~/codex-vm.sh".into(),
             home_server: "http://ha.local:8123".into(),
+            home_outside: "https://home.example.org".into(),
+            home_networks: vec!["0:1:2:3:4:5".into(), "a:b:c:d:e:f".into()],
             home_token: true,
             dock_icon: false,
             start_at_login: false,
@@ -401,11 +425,24 @@ mod tests {
         };
         s.save(&prefs);
         assert_eq!(Settings::load(&prefs), Some(s.clone()));
-        assert_eq!(s.home(), Address::parse("ha.local"));
+        let home = Home {
+            inside: Address::parse("ha.local"),
+            outside: Address::parse("https://home.example.org"),
+        };
+        assert_eq!(s.home(), Some(home.clone()));
+        assert!(s.is_at_home(Some("a:b:c:d:e:f")));
+        assert!(!s.is_at_home(Some("a:b:c:d:e:0")));
+        assert!(!s.is_at_home(None));
         s.home_token = false;
         assert_eq!(s.home(), None);
         (s.home_server, s.home_token) = (String::new(), true);
+        let inside = None;
+        assert_eq!(s.home(), Some(Home { inside, ..home }), "one is enough");
+        s.home_outside = String::new();
+        s.home_networks.clear();
         assert_eq!(s.home(), None);
+        s.save(&prefs);
+        assert_eq!(Settings::load(&prefs), Some(s.clone()));
 
         s.hotkey = None;
         s.claude_path.clear();

@@ -30,6 +30,7 @@ pub mod links;
 pub mod login;
 pub mod markdown;
 pub mod metrics;
+pub mod network;
 pub mod news;
 pub mod notices;
 pub mod pods;

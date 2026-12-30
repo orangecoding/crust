@@ -12,11 +12,12 @@ use objc2_foundation::*;
 
 use crate::app::app;
 use crate::config::{Animation, BLUR, DURATION, FONT_SIZES, NOBODY, OPACITY, Settings};
-use crate::home::{self, Address};
+use crate::home::{self, Address, Home};
 use crate::homehelp;
 use crate::hotkey::{self, Hotkey};
 use crate::input::Mods;
 use crate::limits::{self, Answer, Assistant, Light};
+use crate::network;
 use crate::profile;
 use crate::session;
 use crate::theme::{Rgb, Theme};
@@ -119,6 +120,11 @@ pub struct Controls {
     black_out: Retained<NSButton>,
     preview: Retained<NSButton>,
     home_server: Retained<NSTextField>,
+    home_outside: Retained<NSTextField>,
+    /// How the two addresses are, next to them.
+    home_marks: [Retained<NSTextField>; 2],
+    /// Says that this is the network at home. Only there if Crust does not know it.
+    home_here: Retained<NSButton>,
     home_token: Retained<NSSecureTextField>,
     /// Leads to the page on which Home Assistant makes a token.
     home_create: Retained<NSButton>,
@@ -168,7 +174,7 @@ define_class!(
         fn window_did_resign_key(&self, _: &NSNotification) {
             self.controls().recorder.set_recording(false);
             self.keep_assistant_path();
-            self.keep_home_server();
+            self.keep_home_servers();
             self.keep_home_token();
         }
     }
@@ -363,7 +369,17 @@ define_class!(
 
         #[unsafe(method(homeServerChanged:))]
         fn home_server_changed(&self, _sender: &NSTextField) {
-            self.keep_home_server();
+            self.keep_home_servers();
+        }
+
+        #[unsafe(method(homeOutsideChanged:))]
+        fn home_outside_changed(&self, _sender: &NSTextField) {
+            self.keep_home_servers();
+        }
+
+        #[unsafe(method(homeIsHere:))]
+        fn home_is_here(&self, _sender: Option<&AnyObject>) {
+            app().claim_home();
         }
 
         #[unsafe(method(homeTokenChanged:))]
@@ -546,8 +562,16 @@ impl SettingsWindow {
         }
     }
 
+    /// The one that is good in this network.
     fn typed_address(&self) -> Option<Address> {
-        Address::parse(&self.controls().home_server.stringValue().to_string())
+        let c = self.controls();
+        let [inside, outside] = [&c.home_server, &c.home_outside].map(|f| f.stringValue());
+        let home = Home {
+            inside: Address::parse(&inside.to_string()),
+            outside: Address::parse_outside(&outside.to_string()),
+        };
+        let ways = home.ways(app().is_at_home());
+        ways.into_iter().next().map(|(_, address)| address)
     }
 
     fn allow_create(&self) {
@@ -555,9 +579,10 @@ impl SettingsWindow {
         self.controls().home_create.setEnabled(is_possible);
     }
 
-    fn keep_home_server(&self) {
-        let text = self.controls().home_server.stringValue().to_string();
-        app().set_home_server(&text);
+    fn keep_home_servers(&self) {
+        let c = self.controls();
+        let [inside, outside] = [&c.home_server, &c.home_outside].map(|f| f.stringValue());
+        app().set_home_servers(&inside.to_string(), &outside.to_string());
     }
 
     fn keep_home_token(&self) {
@@ -683,10 +708,30 @@ impl SettingsWindow {
         let c = self.controls();
         let state = app().home_state();
         // Not while somebody is typing there, and what is no address stays to be corrected.
-        if c.home_server.currentEditor().is_none() && state != home::State::NoAddress {
-            c.home_server
-                .setStringValue(&NSString::from_str(&s.home_server));
+        let is_wrong = matches!(state, home::State::NoAddress(_));
+        let fields = [
+            (&c.home_server, &s.home_server),
+            (&c.home_outside, &s.home_outside),
+        ];
+        for (field, saved) in fields {
+            if field.currentEditor().is_none() && !is_wrong {
+                field.setStringValue(&NSString::from_str(saved));
+            }
         }
+        for (field, mark) in c.home_marks.iter().zip(app().home_marks()) {
+            let explained = mark.explain();
+            field.setHidden(explained.is_none());
+            if let Some((light, text)) = explained {
+                field.setAttributedStringValue(&with_light(light, ""));
+                let text = NSString::from_str(&text);
+                field.setToolTip(Some(&text));
+                field.setAccessibilityLabel(Some(&text));
+            }
+        }
+        // Only useful where Crust can recognize the network the next time.
+        let is_elsewhere = state == home::State::Good(home::Way::Elsewhere);
+        let asks = is_elsewhere && network::router().is_some();
+        c.home_here.setHidden(!asks);
         if c.home_token.currentEditor().is_none() {
             c.home_token.setStringValue(&token_shown(s));
         }
@@ -915,31 +960,53 @@ impl SettingsWindow {
                 cell.setScrollable(true);
             }
         };
-        p.label("Server", 48.0);
-        let home_server = NSTextField::textFieldWithString(ns_string!(""), mtm);
-        home_server.setPlaceholderString(Some(ns_string!("homeassistant.local:8123")));
-        unsafe { home_server.setDelegate(Some(ProtocolObject::from_ref(self))) };
-        edit(&home_server, sel!(homeServerChanged:));
-        p.add(&home_server, FIELD, 47.0, 292.0, 22.0);
-        p.label("Token", 80.0);
+        let server = |label: &str, example: &str, action: Sel, top: f64| {
+            p.label(label, top + 1.0);
+            let field = NSTextField::textFieldWithString(ns_string!(""), mtm);
+            field.setPlaceholderString(Some(&NSString::from_str(example)));
+            unsafe { field.setDelegate(Some(ProtocolObject::from_ref(self))) };
+            edit(&field, action);
+            p.add(&field, FIELD, top, 292.0, 22.0);
+            field
+        };
+        let example = "homeassistant.local:8123";
+        let action = sel!(homeServerChanged:);
+        let home_server = server("Internal address", example, action, 42.0);
+        let example = "https://home.example.org";
+        let action = sel!(homeOutsideChanged:);
+        let home_outside = server("External address", example, action, 72.0);
+        let home_marks = [42.0, 72.0].map(|top| {
+            let field = p.text(FIELD + 300.0, top + 1.0, 20.0);
+            field.setIdentifier(Some(ns_string!("HomeMark")));
+            field
+        });
+        p.label("Token", 103.0);
         let home_token = NSSecureTextField::new(mtm);
         unsafe { home_token.setDelegate(Some(ProtocolObject::from_ref(self))) };
         edit(&home_token, sel!(homeTokenChanged:));
-        p.add(&home_token, FIELD, 79.0, 196.0, 22.0);
+        p.add(&home_token, FIELD, 102.0, 196.0, 22.0);
         unsafe {
-            home_server.setNextKeyView(Some(&home_token));
+            home_server.setNextKeyView(Some(&home_outside));
+            home_outside.setNextKeyView(Some(&home_token));
             home_token.setNextKeyView(Some(&home_server));
         }
-        let home_create = p.button("Create…", sel!(createToken:), FIELD + 200.0, 76.0, 92.0);
-        let home_state = p.text(FIELD, 112.0, SIZE.width - FIELD - 24.0);
+        let home_create = p.button("Create…", sel!(createToken:), FIELD + 200.0, 99.0, 92.0);
+        let home_state = p.text(FIELD, 133.0, SIZE.width - FIELD - 24.0);
         home_state.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
         home_state.setUsesSingleLineMode(false);
         home_state.setMaximumNumberOfLines(4);
-        p.add(&home_state, FIELD, 115.0, SIZE.width - FIELD - 24.0, 66.0);
+        p.add(&home_state, FIELD, 136.0, SIZE.width - FIELD - 24.0, 66.0);
+        let home_here = p.button(
+            "I Am at Home",
+            sel!(homeIsHere:),
+            FIELD + 14.0,
+            173.0,
+            120.0,
+        );
         let hint = "Your devices have to be exposed to the voice assistant first.";
-        p.hint(hint, 194.0);
+        p.hint(hint, 209.0);
         let hint = "Only what you type after ⌘H is sent, nothing from the terminal.";
-        p.hint(hint, 211.0);
+        p.hint(hint, 226.0);
 
         let program: [Retained<NSView>; 4] = [
             Retained::into_super(Retained::into_super(program)),
@@ -974,6 +1041,9 @@ impl SettingsWindow {
             black_out,
             preview,
             home_server,
+            home_outside,
+            home_marks,
+            home_here,
             home_token,
             home_create,
             home_state,

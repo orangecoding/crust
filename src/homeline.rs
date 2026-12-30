@@ -434,7 +434,7 @@ impl HomeLine {
     // Sentences and answers
 
     fn send(&self) {
-        let (Some(session), Some(address)) = (app().active(), app().settings().home()) else {
+        let (Some(session), Some(home)) = (app().active(), app().settings().home()) else {
             return;
         };
         let (id, number) = (session.id, self.ivars().sentences.get() + 1);
@@ -444,7 +444,7 @@ impl HomeLine {
             };
             self.ivars().sentences.set(number);
             let request = Request {
-                address,
+                ways: home.ways(app().is_at_home()),
                 conversation: chat.conversation.clone(),
                 sentence,
             };

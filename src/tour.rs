@@ -198,10 +198,10 @@ pub fn home_state(state: &home::State) -> Setup {
     let (light, text) = match state {
         home::State::Empty => (Light::Off, "Not set up yet".into()),
         // What the settings say after that is on the card already.
-        home::State::Good => (Light::Good, "Connected".into()),
+        home::State::Good(_) => (Light::Good, "Connected".into()),
         other => other.explain(),
     };
-    let works = matches!(state, home::State::Good | home::State::Trying);
+    let works = matches!(state, home::State::Good(_) | home::State::Trying);
     Setup {
         light,
         text,
@@ -415,7 +415,7 @@ mod tests {
             (Light::Off, "Not set up yet")
         );
         assert_eq!(new.button, "Set it up…");
-        let good = home_state(&home::State::Good);
+        let good = home_state(&home::State::Good(home::Way::Only));
         assert_eq!((good.light, good.text.as_str()), (Light::Good, "Connected"));
         assert_eq!(good.button, "Settings…");
         let bad = home_state(&home::State::Bad(home::Failure::Refused));

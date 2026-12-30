@@ -68,7 +68,11 @@ If the assistant gives up on a sentence, you see the reason in red, and the next
 
 Esc while you wait only ends the waiting. What Home Assistant has begun, it finishes.
 
-To set it up, go to "Home Assistant" in the settings and enter the address, for example `homeassistant.local:8123`. "Create…" opens the page on which Home Assistant makes tokens, they are at the very bottom. Paste yours into the second field, and the text below tells you whether it works. macOS may ask whether Crust can use your local network. It has to, or it never gets to the server.
+To set it up, go to "Home Assistant" in the settings and enter the address, for example `homeassistant.local:8123`. "Create…" opens the page on which Home Assistant makes tokens, they are at the very bottom. Paste yours into the last field, and the text below tells you whether it works. macOS may ask whether Crust can use your local network. It has to, or it never gets to the server.
+
+There are two fields for the address, and one of them is enough. The internal address is the one that only works at home. The external one works from everywhere, for example `https://home.example.org`, and Crust takes `https://` if you leave that out. The mark next to each field shows whether Crust gets through and whether the token is good there. Point at it to read more.
+
+With both, Crust picks the right one for every sentence. Once the internal address has worked, it remembers the router of that network, and from then on it only uses the internal address there. If that doesn't answer within two seconds, it takes the external one. In any other network it goes straight to the external one and never even tries the internal address, because there it could belong to somebody else, who would get your token. If you are at home and Crust doesn't know it, say with a new router, press "I Am at Home" in the settings.
 
 Home Assistant also needs an assistant, and your devices have to be exposed to it, otherwise it doesn't know them. The assistant is usually there already. "How to configure" at the top explains both with pictures, and its buttons open the right pages of your server.
 
@@ -76,7 +80,7 @@ Until all of that is done, Cmd+H hides Crust like any other app. After that you 
 
 What you type is sent, and nothing from the terminal. If the connection breaks off, Crust doesn't send the sentence again by itself, since nobody knows whether the light has already been switched.
 
-The token is in your keychain. Other programs you run can read it there too. With an address that begins with `http://`, it goes through the network unencrypted. Most people do that at home, but from anywhere else use `https://`.
+The token is in your keychain. Other programs you run can read it there too. With an address that begins with `http://`, it goes through the network unencrypted. Most people do that at home, but use `https://` for the external address.
 
 ## Install
 

@@ -28,6 +28,7 @@ use crate::kube;
 use crate::limits::{self, Assistant, Limits};
 use crate::login;
 use crate::metrics::Sampler;
+use crate::network;
 use crate::news::NewsWindow;
 use crate::notices;
 use crate::pods;
@@ -104,6 +105,9 @@ pub struct App {
     vault: Vault,
     /// How the connection to it is, and how many times that was tried.
     home_state: RefCell<home::State>,
+    home_marks: RefCell<[home::Mark; 2]>,
+    /// The router of the network that is the one at home, says the user.
+    home_claimed: RefCell<Option<String>>,
     home_checks: Cell<u64>,
     menu_items: OnceCell<MenuItems>,
     title_height: f64,
@@ -280,6 +284,8 @@ impl App {
                 NSProcessInfo::processInfo().processName()
             )),
             home_state: RefCell::default(),
+            home_marks: RefCell::default(),
+            home_claimed: RefCell::default(),
             home_checks: Cell::new(0),
             menu_items: OnceCell::new(),
             view,
@@ -1899,26 +1905,55 @@ impl App {
         self.home_state.borrow().clone()
     }
 
-    fn set_home_state(&self, state: home::State) {
+    /// How the two addresses are, the one at home first.
+    pub fn home_marks(&self) -> [home::Mark; 2] {
+        self.home_marks.borrow().clone()
+    }
+
+    fn set_home_state(&self, state: home::State, marks: [home::Mark; 2]) {
         // What is still on its way was about something else.
         self.home_checks.set(self.home_checks.get() + 1);
+        self.show_home_state(state, marks);
+    }
+
+    fn show_home_state(&self, state: home::State, marks: [home::Mark; 2]) {
         self.home_state.replace(state);
+        self.home_marks.replace(marks);
         self.refresh_settings();
     }
 
-    /// Takes the address the way the user has written it. Nothing removes it, and what cannot be
-    /// one leaves the old one in place.
-    pub fn set_home_server(&self, text: &str) {
-        let address = Address::parse(text).map(|a| a.base());
-        if address.is_none() && !text.trim().is_empty() {
-            return self.set_home_state(home::State::NoAddress);
+    /// Takes the addresses the way the user has written them, the one at home and the one from
+    /// everywhere else. Nothing removes one, and what cannot be one leaves the old ones in place.
+    pub fn set_home_servers(&self, inside: &str, outside: &str) {
+        let addresses = [
+            (inside, Address::parse(inside)),
+            (outside, Address::parse_outside(outside)),
+        ];
+        let is_wrong = |(text, address): &(&str, Option<Address>)| {
+            address.is_none() && !text.trim().is_empty()
+        };
+        if let Some((text, _)) = addresses.iter().find(|a| is_wrong(a)) {
+            let marks = addresses.each_ref().map(|address| match is_wrong(address) {
+                true => home::Mark::NoAddress,
+                false => home::Mark::None,
+            });
+            return self.set_home_state(home::State::NoAddress(text.trim().into()), marks);
         }
-        let address = address.unwrap_or_default();
-        let is_new = self.settings.borrow().home_server != address;
-        if is_new || self.home_state() == home::State::NoAddress {
-            self.home_state.take();
-            self.change(|s| s.home_server = address);
-            self.check_home();
+        let [inside, outside] = addresses.map(|(_, a)| a.map(|a| a.base()).unwrap_or_default());
+        let (new_inside, new_outside) = {
+            let s = self.settings.borrow();
+            (s.home_server != inside, s.home_outside != outside)
+        };
+        let was_wrong = matches!(self.home_state(), home::State::NoAddress(_));
+        if new_inside || new_outside || was_wrong {
+            self.forget_home_state();
+            self.change(|s| {
+                if new_inside {
+                    s.home_networks.clear();
+                }
+                (s.home_server, s.home_outside) = (inside, outside);
+            });
+            self.try_new_home();
         }
     }
 
@@ -1926,40 +1961,103 @@ impl App {
     pub fn set_home_token(&self, token: &str) {
         let has_token = !token.is_empty();
         if has_token && !self.vault.save(token) {
-            return self.set_home_state(home::State::NoToken);
+            return self.set_home_state(home::State::NoToken, Default::default());
         }
         if !has_token {
             self.vault.remove();
         }
-        self.home_state.take();
+        self.forget_home_state();
         self.change(|s| s.home_token = has_token);
+        self.try_new_home();
+    }
+
+    fn forget_home_state(&self) {
+        self.home_state.take();
+        self.home_marks.take();
+    }
+
+    /// Whether this is the network in which the address for home is good.
+    pub fn is_at_home(&self) -> bool {
+        let router = network::router();
+        self.settings.borrow().is_at_home(router.as_deref())
+    }
+
+    /// The user says so. That counts until the address for home has worked, because then Crust
+    /// knows the network, or until Crust ends.
+    pub fn claim_home(&self) {
+        self.home_claimed.replace(network::router());
         self.check_home();
     }
 
-    /// Tries whether Home Assistant can be reached and takes the token, for the settings.
+    /// As long as the address for home has not worked anywhere, whoever has just typed something
+    /// wants to know whether it does here.
+    fn try_new_home(&self) {
+        let is_new = self.settings.borrow().home_networks.is_empty();
+        if is_new {
+            self.claim_home();
+        } else {
+            self.check_home();
+        }
+    }
+
+    /// Tries whether Home Assistant can be reached and takes the token, for the settings. A network
+    /// in which the address for home works is remembered.
     pub fn check_home(&self) {
-        let Some(address) = self.settings.borrow().home() else {
-            return self.set_home_state(home::State::Empty);
+        let router = network::router();
+        let is_claimed = router.is_some() && router == *self.home_claimed.borrow();
+        let is_at_home = is_claimed || self.settings.borrow().is_at_home(router.as_deref());
+        let Some(home) = self.settings.borrow().home() else {
+            return self.set_home_state(home::State::Empty, Default::default());
         };
         // What has worked before may stay until it is known to be different.
         let state = match self.home_state() {
-            home::State::Good => home::State::Good,
+            good @ home::State::Good(_) => good,
             _ => home::State::Trying,
         };
-        self.set_home_state(state);
+        self.set_home_state(state, self.new_marks(home.marks(is_at_home, &[], false)));
         let (number, vault) = (self.home_checks.get(), self.vault.clone());
         std::thread::spawn(move || {
-            let token = vault.read().ok_or(home::Failure::Refused);
-            let state = match token.and_then(|token| home::check(&address, &token)) {
-                Ok(()) => home::State::Good,
-                Err(failure) => home::State::Bad(failure),
+            let tell = |tried: &[home::Tried], is_done: bool| {
+                let (home, tried, router) = (home.clone(), tried.to_vec(), router.clone());
+                on_main(move |app| {
+                    if app.home_checks.get() == number {
+                        let marks = home.marks(is_at_home, &tried, is_done);
+                        if marks[0] == home::Mark::Good
+                            && let Some(router) = router
+                        {
+                            app.remember_home(router);
+                        }
+                        let state = match home::sum(&tried) {
+                            Ok(way) => home::State::Good(way),
+                            Err(failure) if is_done => home::State::Bad(failure),
+                            Err(_) => app.home_state(),
+                        };
+                        app.show_home_state(state, app.new_marks(marks));
+                    }
+                });
             };
-            on_main(move |app| {
-                if app.home_checks.get() == number {
-                    app.set_home_state(state);
-                }
-            });
+            match vault.read() {
+                Some(token) => home::check(&home.clone().ways(is_at_home), &token, tell),
+                None => tell(&[], true),
+            }
         });
+    }
+
+    /// The same for the marks: they only change once something else is known.
+    fn new_marks(&self, mut marks: [home::Mark; 2]) -> [home::Mark; 2] {
+        for (new, old) in marks.iter_mut().zip(self.home_marks()) {
+            if *new == home::Mark::Trying && old == home::Mark::Good {
+                *new = old;
+            }
+        }
+        marks
+    }
+
+    fn remember_home(&self, router: String) {
+        self.home_claimed.take();
+        if !self.settings.borrow().is_at_home(Some(&router)) {
+            self.change(|s| s.home_networks.push(router));
+        }
     }
 
     // Window events

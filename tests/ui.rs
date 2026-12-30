@@ -344,6 +344,13 @@ fn pause(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
+/// Shows the window after Command-H. macOS brings the next app to the front with a delay, and if
+/// that comes later than this, the window ends up behind it.
+fn show_again() {
+    pause(400);
+    main_do(|| app().show());
+}
+
 fn window(title_or_class: &str) -> Option<Retained<NSWindow>> {
     let windows = NSApplication::sharedApplication(mtm()).windows();
     windows
@@ -1609,7 +1616,7 @@ fn script(folder: &std::path::Path) {
     wait("without Home Assistant, Command-H hides Crust", || {
         ns_app().isHidden()
     });
-    main_do(|| app().show());
+    show_again();
     wait("and back", || {
         main_window().isKeyWindow() && main_window().alphaValue() == 1.0
     });
@@ -1875,7 +1882,7 @@ fn script(folder: &std::path::Path) {
     assert_eq!(main_do(|| app().vault().read()), None);
     main_do(|| command(H, "h"));
     wait("and Command-H hides Crust again", || ns_app().isHidden());
-    main_do(|| app().show());
+    show_again();
     wait("shown for the rest", || {
         main_window().isKeyWindow() && main_window().alphaValue() == 1.0
     });

@@ -115,6 +115,8 @@ const STEP: Duration = Duration::from_millis(100);
 
 /// What an answer without words becomes, as from a script that only does something.
 const SILENT: &str = "Done, without an answer.";
+/// What a failure without words becomes.
+const NO_REASON: &str = "Home Assistant reports an error.";
 
 pub struct Request {
     pub address: Address,
@@ -146,6 +148,9 @@ pub enum Failure {
     Lost,
     /// In the words of Home Assistant.
     Said(String),
+    /// The assistant broke off, with its reason. Home Assistant keeps that in the conversation,
+    /// where a model that has refused once tends to refuse everything after it.
+    GaveUp(String),
 }
 
 impl Failure {
@@ -172,6 +177,10 @@ impl Failure {
                 "The connection broke off. Whether Home Assistant has done it is not known.".into()
             }
             Failure::Said(reason) => reason.clone(),
+            Failure::GaveUp(reason) => format!(
+                "{}. The assistant gave up, and whether it has done anything is not known. The next sentence begins a new conversation.",
+                reason.trim_end_matches('.')
+            ),
         }
     }
 }
@@ -338,11 +347,21 @@ fn ask(
                 }
             }
             "intent-end" => {
-                let inside = ["intent_output", "response", "speech", "plain"];
-                let plain = inside
-                    .iter()
-                    .try_fold(data, |outer, name| member(&outer, name));
+                let inside = |names: &[&str]| {
+                    let mut names = ["intent_output", "response"].iter().chain(names);
+                    names.try_fold(data.clone(), |outer, name| member(&outer, name))
+                };
+                let plain = inside(&["speech", "plain"]);
                 let speech = plain.and_then(|p| text(&p, "speech")).unwrap_or(answer);
+                // It broke off. The other codes are answers: it has not understood, for example.
+                let code = inside(&["data"]).and_then(|d| text(&d, "code"));
+                if code.as_deref() == Some("unknown") {
+                    let reason = match speech.trim() {
+                        "" => NO_REASON,
+                        reason => reason,
+                    };
+                    return Err(Failure::GaveUp(reason.into()));
+                }
                 return Ok(match speech.trim() {
                     "" => SILENT.into(),
                     speech => speech.into(),
@@ -357,7 +376,7 @@ fn ask(
 fn said(error: &AnyObject) -> Failure {
     let reason = text(error, "message").filter(|m| !m.trim().is_empty());
     let reason = reason.or_else(|| text(error, "code"));
-    Failure::Said(reason.unwrap_or("Home Assistant reports an error.".into()))
+    Failure::Said(reason.unwrap_or(NO_REASON.into()))
 }
 
 /// The number of an error, or 0 if somebody has stopped waiting or waited too long.
@@ -634,6 +653,23 @@ mod tests {
     }
 
     #[test]
+    fn an_assistant_that_gives_up_has_not_answered() {
+        let last = |s: &str| all(s, None).0.pop().unwrap();
+        let reason = "Potential policy violation detected";
+        assert_eq!(
+            last("give up"),
+            Event::Failed(Failure::GaveUp(reason.into()))
+        );
+        assert_eq!(
+            last("give up silently"),
+            Event::Failed(Failure::GaveUp("Home Assistant reports an error.".into()))
+        );
+        // It has understood nothing, but the conversation can go on.
+        let answer = "Sorry, I couldn't understand that";
+        assert_eq!(last("gibberish"), Event::Done(answer.into()));
+    }
+
+    #[test]
     fn calling_off_only_ends_the_waiting() {
         let server = StandIn::start();
         let (asking, rx) = send(&server, "slow", None);
@@ -760,5 +796,11 @@ mod tests {
             "The connection broke off. Whether Home Assistant has done it is not known."
         );
         assert_eq!(Failure::Said("Oh no".into()).explain(), "Oh no");
+        for reason in ["Oh no", "Oh no."] {
+            assert_eq!(
+                Failure::GaveUp(reason.into()).explain(),
+                "Oh no. The assistant gave up, and whether it has done anything is not known. The next sentence begins a new conversation."
+            );
+        }
     }
 }

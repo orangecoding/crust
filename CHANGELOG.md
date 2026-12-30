@@ -2,6 +2,13 @@
 
 What is new in Crust, latest version first. The downloads are on the [releases page](https://github.com/orangecoding/crust/releases).
 
+## 2.3.1 (2026-12-30)
+
+### Fixed
+
+- If the assistant of Home Assistant gives up on a sentence, for example with "Potential policy violation detected", Crust shows that in red as an error. Before, it looked like a normal answer. The next sentence then begins a new conversation, because in the old one the assistant often refused everything after that. The sentence is back in the field and is not sent again by itself, since the device may already have been switched.
+- The window no longer opens below the visible part of the screen. That could happen if macOS does not count the main screen from zero, as seen on a virtual one.
+
 ## 2.3.0 (2026-12-29)
 
 ### New

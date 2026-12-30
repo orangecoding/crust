@@ -64,6 +64,8 @@ The sentence goes to the assistant you have marked as preferred under "Voice ass
 
 The line sits below the terminal, like the one for questions. It works while a build is running, and the shell doesn't notice any of it. Every tab has its own conversation. Arrow up brings back earlier sentences, Cmd+N begins a new conversation, and Esc closes the line. After five quiet minutes Home Assistant itself forgets what you were talking about, so say the whole thing again then.
 
+If the assistant gives up on a sentence, you see the reason in red, and the next sentence begins a new conversation. In the old one it would often refuse everything else as well. Crust doesn't send the sentence again by itself, because the light may already be on. It is back in the field, and Return sends it.
+
 Esc while you wait only ends the waiting. What Home Assistant has begun, it finishes.
 
 To set it up, go to "Home Assistant" in the settings and enter the address, for example `homeassistant.local:8123`. "Create…" opens the page on which Home Assistant makes tokens, they are at the very bottom. Paste yours into the second field, and the text below tells you whether it works. macOS may ask whether Crust can use your local network. It has to, or it never gets to the server.

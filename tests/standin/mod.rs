@@ -1,6 +1,6 @@
 //! Stands in for Home Assistant: a server on this Mac that signs in who has the token, and answers
 //! a few sentences the way the real one does. Its events have the form the real one sent on
-//! 2026-12-29.
+//! 2026-12-29 and 2026-12-30.
 
 use std::ffi::c_void;
 use std::io::{Read, Write};
@@ -129,11 +129,16 @@ fn answer(
             &format!(r#"{{"id":{id},"type":"event","event":{event}}}"#),
         )
     };
-    let end = |speech: &str| {
+    let finish = |speech: &str, outcome: &str| {
         let speech = quoted(speech);
         format!(
-            r#"{{"processed_locally":true,"intent_output":{{"response":{{"speech":{{"plain":{{"speech":{speech},"extra_data":null}}}},"response_type":"action_done"}},"conversation_id":"{conversation}","continue_conversation":false}}}}"#
+            r#"{{"processed_locally":true,"intent_output":{{"response":{{"speech":{{"plain":{{"speech":{speech},"extra_data":null}}}},{outcome}}},"conversation_id":"{conversation}","continue_conversation":false}}}}"#
         )
+    };
+    let end = |speech: &str| finish(speech, r#""response_type":"action_done""#);
+    let fail = |speech: &str, code: &str| {
+        let outcome = format!(r#""response_type":"error","data":{{"code":"{code}"}}"#);
+        finish(speech, &outcome)
     };
     let begin = format!(
         r#"{{"pipeline":"01b","language":"de","conversation_id":"{conversation}","runner_data":{{"stt_binary_handler_id":null,"timeout":300}}}}"#
@@ -172,6 +177,15 @@ fn answer(
             "error",
             r#"{"code":"intent-failed","message":"Unexpected error"}"#,
         )?,
+        "give up" => {
+            let reason = "Potential policy violation detected";
+            tell("intent-end", &fail(reason, "unknown"))?;
+        }
+        "give up silently" => tell("intent-end", &fail("", "unknown"))?,
+        "gibberish" => {
+            let reason = "Sorry, I couldn't understand that";
+            tell("intent-end", &fail(reason, "no_intent_match"))?;
+        }
         "slow" => {
             work()?;
             tell("intent-end", &end("That took a while"))?;

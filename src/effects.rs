@@ -11,6 +11,7 @@ use std::time::Duration;
 use objc2::MainThreadOnly;
 use objc2_app_kit::{NSScreen, NSWindow};
 use objc2_core_foundation::CGAffineTransform;
+use objc2_foundation::NSRect;
 
 struct WindowServer {
     connection: u32,
@@ -63,17 +64,21 @@ pub fn set_scale(window: &NSWindow, scale: f64, drop: f64) -> bool {
         return false;
     };
     let frame = window.frame();
-    // The window server counts from the upper left corner of the main screen.
-    let top = main.frame().size.height - (frame.origin.y + frame.size.height);
     let t = transform(
         frame.origin.x,
-        top,
+        below_top(main.frame(), frame),
         frame.size.width,
         frame.size.height,
         scale,
         drop,
     );
     unsafe { f(s.connection, window.windowNumber() as u32, t) == 0 }
+}
+
+/// How far the window is below the upper edge of the main screen, from where the window server
+/// counts. AppKit counts from the bottom, and that is not always at 0.
+fn below_top(main: NSRect, window: NSRect) -> f64 {
+    main.max().y - window.max().y
 }
 
 /// The window server wants the way back: from a point on the screen to a point in the window.
@@ -141,9 +146,20 @@ impl Toggle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::rect;
 
     fn apply(t: CGAffineTransform, x: f64, y: f64) -> (f64, f64) {
         (t.a * x + t.c * y + t.tx, t.b * x + t.d * y + t.ty)
+    }
+
+    #[test]
+    fn finds_the_window_wherever_the_screen_begins() {
+        // A virtual screen was seen at -1104 on 2026-12-30, and the window ended up below it.
+        for bottom in [0.0, -1104.0] {
+            let main = rect(0.0, bottom, 1702.0, 1104.0);
+            let window = rect(371.0, bottom + 408.0, 960.0, 560.0);
+            assert_eq!(below_top(main, window), 136.0, "from {bottom}");
+        }
     }
 
     #[test]

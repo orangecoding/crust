@@ -88,6 +88,9 @@ impl HomeChat {
         self.partial.clear();
         self.asking = None;
         self.is_refused = failure == Some(Failure::Refused);
+        if let Some(Failure::GaveUp(_)) = failure {
+            self.conversation = None;
+        }
         if failure.is_some() {
             self.draft = sentence.clone();
         }
@@ -237,6 +240,24 @@ mod tests {
             ("Licht an", "")
         );
         assert_eq!(chat.waiting, None);
+    }
+
+    #[test]
+    fn begins_anew_after_the_assistant_gave_up() {
+        let mut chat = HomeChat::default();
+        let mut fail = |number, failure: Failure| {
+            chat.draft = "Drucker an".into();
+            chat.submit(number);
+            chat.hear(number, Event::Began("conv-1".into()));
+            chat.hear(number, Event::Failed(failure));
+            (chat.conversation.clone(), chat.turns.len())
+        };
+        let goes_on = Some("conv-1".to_string());
+        assert_eq!(fail(1, Failure::Said("Oh no".into())), (goes_on, 1));
+        assert_eq!(fail(2, Failure::GaveUp("Oh no".into())), (None, 2));
+        assert!(chat.turns[1].has_failed);
+        assert_eq!(chat.waiting, None, "it is not sent again");
+        assert_eq!(chat.draft, "Drucker an");
     }
 
     #[test]

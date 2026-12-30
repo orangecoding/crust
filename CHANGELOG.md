@@ -2,6 +2,18 @@
 
 What is new in Crust, latest version first. The downloads are on the [releases page](https://github.com/orangecoding/crust/releases).
 
+## 2.6.1 (2026-12-30)
+
+### Changed
+
+- The answers behind Cmd+K are as short as the question allows. If you ask for a command, you get the command and nothing else. "What is going on here?" gets you the cause in one sentence and the command that helps. If you want to know more, ask for an explanation.
+- A command that could destroy something you don't expect has a short warning above it.
+- Commands and code in the answers have colors now, the same as in nano. The question is grey, so the answer stands out.
+
+### Fixed
+
+- Building Crust yourself also works with the Rust from Homebrew. It comes without the text of its license, and the build stopped because of that.
+
 ## 2.6.0 (2026-12-30)
 
 ### New

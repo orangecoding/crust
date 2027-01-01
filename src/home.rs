@@ -6,7 +6,7 @@
 //! library of macOS only comes into memory with the first connection.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -96,6 +96,33 @@ impl Address {
 
     pub fn socket(&self) -> String {
         self.scheme("ws") + "/api/websocket"
+    }
+
+    /// The name and the port, also if nobody has written one.
+    pub fn target(&self) -> (&str, u16) {
+        let usual = if self.is_secure { 443 } else { 80 };
+        let written = self.place.rsplit_once(':');
+        let written = written.and_then(|(name, port)| Some((name, port.parse().ok()?)));
+        let (name, port) = written.unwrap_or((&self.place, usual));
+        (name.trim_matches(['[', ']']), port)
+    }
+
+    /// Reads it from what the network library calls an address.
+    fn of(url: &NSURL) -> Option<Address> {
+        let url = url.absoluteString()?.to_string();
+        Address::parse(&match url.strip_prefix("ws") {
+            Some(rest) => format!("http{rest}"),
+            None => url,
+        })
+    }
+
+    /// Whether the token may go to where a server has sent Crust on to. That has to be the same
+    /// server, and the connection must not be less secure.
+    fn may_lead_to(&self, other: &Address) -> bool {
+        let ((name, port), (other_name, other_port)) = (self.target(), other.target());
+        let is_step_up = !self.is_secure && other.is_secure;
+        let is_same = self.is_secure == other.is_secure && port == other_port;
+        name == other_name && (is_same || is_step_up)
     }
 
     /// The page on which the user makes tokens.
@@ -214,6 +241,9 @@ const FIRST: Duration = Duration::from_secs(2);
 const PATIENCE: Duration = Duration::from_secs(300);
 /// The reason for a timeout comes after the end.
 const AFTERWARDS: Duration = Duration::from_secs(1);
+/// So long a message may be. macOS ends the connection after 1 MB if nobody asks for more, and an
+/// agent with tools may pass on everything they have returned.
+const LONGEST: isize = 16 << 20;
 /// How often to see whether somebody still wants to know.
 const STEP: Duration = Duration::from_millis(100);
 
@@ -246,8 +276,15 @@ pub enum Failure {
     Unreachable(String),
     Offline,
     Certificate(String),
-    /// The token is wrong, or there is none.
+    /// Something answers, but not the way Home Assistant does. With the number of its answer.
+    Http(String, isize),
+    /// The server sends Crust on to another one. That comes second, the way one would type it.
+    Moved(String, String),
+    /// The token is wrong.
     Refused,
+    /// The token is not to be had from the keychain, or does not get into it. Nobody has asked Home
+    /// Assistant.
+    Keychain,
     /// After the sentence was sent.
     Lost,
     /// In the words of Home Assistant.
@@ -276,7 +313,17 @@ impl Failure {
             Failure::Certificate(server) => format!(
                 "No secure connection to {server}. This Mac does not trust its certificate, or it needs http:// instead."
             ),
+            Failure::Http(server, 403) => format!(
+                "{server} refuses this Mac (HTTP 403). Home Assistant does that after too many wrong tokens, until the address is gone from its file ip_bans.yaml."
+            ),
+            Failure::Http(server, number) => {
+                format!("{server} answers, but not like Home Assistant (HTTP {number}).")
+            }
+            Failure::Moved(server, other) => format!(
+                "{server} sends Crust on to {other}, which does not get the token. If that is your Home Assistant, enter its address."
+            ),
             Failure::Refused => "Home Assistant does not accept the token.".into(),
+            Failure::Keychain => "Crust cannot get to the token in your keychain. Unlock the keychain and try again, or enter the token once more.".into(),
             Failure::Lost => {
                 "The connection broke off. Whether Home Assistant has done it is not known.".into()
             }
@@ -305,11 +352,12 @@ pub enum State {
 
 impl State {
     /// Whether there may be another answer now without anything new being typed. Not after a refused
-    /// token: with a locked keychain, macOS would ask for the password again and again.
+    /// token, and not after trouble with the keychain: with a locked one, macOS would ask for the
+    /// password again and again.
     pub fn is_worth_another_try(&self) -> bool {
         match self {
             State::Empty => true,
-            State::Bad(failure) => *failure != Failure::Refused,
+            State::Bad(failure) => !matches!(failure, Failure::Refused | Failure::Keychain),
             // This Mac may be in another network by now.
             State::Good(way) => *way != Way::Only,
             _ => false,
@@ -347,6 +395,30 @@ impl State {
     }
 }
 
+/// Sentences without an answer, also those nobody waits for any more.
+static UNFINISHED: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether Home Assistant may still be doing something. It would stop halfway if Crust ended now.
+pub fn is_busy() -> bool {
+    UNFINISHED.load(Ordering::Acquire) > 0
+}
+
+/// Counts as one of them for as long as it exists.
+struct Unfinished;
+
+impl Unfinished {
+    fn new() -> Unfinished {
+        UNFINISHED.fetch_add(1, Ordering::AcqRel);
+        Unfinished
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        UNFINISHED.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A sentence on its way. Dropping it only ends the waiting: what Home Assistant has begun, it
 /// finishes. For that the connection stays, because it would stop as soon as that is closed.
 pub struct Asking {
@@ -365,13 +437,15 @@ impl Asking {
         let asking = Asking {
             is_over: is_over.clone(),
         };
+        let unfinished = Unfinished::new();
         std::thread::spawn(move || {
+            let _unfinished = unfinished;
             let tell = |event| {
                 if !is_over.load(Ordering::Acquire) {
                     tell(event);
                 }
             };
-            let answer = token().ok_or(Failure::Refused).and_then(|token| {
+            let answer = token().ok_or(Failure::Keychain).and_then(|token| {
                 autoreleasepool(|_| ask(&request, &token, is_over.clone(), &tell))
             });
             tell(match answer {
@@ -426,7 +500,7 @@ pub fn sum(tried: &[Tried]) -> Result<Way, Failure> {
         .collect();
     Err(match (silent, failures().next_back()) {
         // Without a token there is nothing to try.
-        (_, None) => Failure::Refused,
+        (_, None) => Failure::Keychain,
         (Some(silent), _) => Failure::Unreachable(silent.join(" or ")),
         (None, Some(last)) => last.clone(),
     })
@@ -464,9 +538,11 @@ fn ask(
     let mut answer = String::new();
     // An agent with tools also reports what they have returned.
     let mut is_answer = true;
-    let mut patience = PATIENCE;
+    let mut until = Instant::now() + PATIENCE;
+    let mut has_ended = false;
     loop {
-        let message = line.receive(patience).map_err(|_| Failure::Lost)?;
+        let left = until.saturating_duration_since(Instant::now());
+        let message = line.receive(left).map_err(|_| Failure::Lost)?;
         if let Some(error) = member(&message, "error") {
             return Err(said(&error));
         }
@@ -474,8 +550,10 @@ fn ask(
             continue;
         };
         let kind = text(&event, "type").unwrap_or_default();
-        if kind == "run-end" {
-            patience = AFTERWARDS;
+        // What comes after the end does not keep anybody waiting any longer.
+        if !has_ended {
+            has_ended = kind == "run-end";
+            until = Instant::now() + if has_ended { AFTERWARDS } else { PATIENCE };
         }
         let Some(data) = member(&event, "data") else {
             continue;
@@ -590,6 +668,7 @@ impl Line {
         settings.setTimeoutIntervalForRequest(PATIENCE.as_secs_f64());
         let session = NSURLSession::sessionWithConfiguration(&settings);
         let task = session.webSocketTaskWithURL(&url);
+        task.setMaximumMessageSize(LONGEST);
         let (tell, heard) = channel();
         let line = Line {
             session,
@@ -598,12 +677,21 @@ impl Line {
             heard,
             is_over,
         };
+        // The library may write a name in its own way, so this is the one to compare with.
+        let asked = line.place().ok_or_else(nobody)?;
         line.task.resume();
         let until = Instant::now() + patience;
         loop {
             let left = until.saturating_duration_since(Instant::now());
             let message = line.receive(left);
-            let message = message.map_err(|code| Failure::from_code(code, address.shown()))?;
+            // By now Crust may be somewhere else, if the server has sent it there.
+            if let Some(other) = line.place().filter(|other| !asked.may_lead_to(other)) {
+                return Err(Failure::Moved(address.shown().into(), other.base()));
+            }
+            let message = message.map_err(|code| match line.status() {
+                Some(number) => Failure::Http(address.shown().into(), number),
+                None => Failure::from_code(code, address.shown()),
+            })?;
             match text(&message, "type").as_deref() {
                 Some("auth_required") => {
                     let (kind, token) = (string("auth"), string(token));
@@ -614,6 +702,17 @@ impl Line {
                 _ => {}
             }
         }
+    }
+
+    /// Where the connection leads right now.
+    fn place(&self) -> Option<Address> {
+        Address::of(&*self.task.currentRequest()?.URL()?)
+    }
+
+    /// The number of an answer over HTTP that is not the beginning of a conversation.
+    fn status(&self) -> Option<isize> {
+        let answer = self.task.response()?.downcast::<NSHTTPURLResponse>().ok()?;
+        Some(answer.statusCode()).filter(|number| *number != 101)
     }
 
     /// If it does not arrive, there will be no answer either, and that is noticed.
@@ -639,7 +738,9 @@ impl Line {
     /// The next message, if it comes in time.
     fn receive(&self, patience: Duration) -> Result<Retained<AnyObject>, Broken> {
         let until = Instant::now() + patience;
-        loop {
+        let is_too_late = || self.is_over.load(Ordering::Acquire) || Instant::now() >= until;
+        // Somebody who never stops talking does not get more time than somebody who is silent.
+        while !is_too_late() {
             let tell = self.tell.clone();
             let done = RcBlock::new(
                 move |message: *mut NSURLSessionWebSocketMessage, error: *mut NSError| {
@@ -658,17 +759,15 @@ impl Line {
                 match self.heard.recv_timeout(STEP) {
                     Ok(heard) => break heard?,
                     Err(RecvTimeoutError::Disconnected) => return Err(0),
-                    Err(RecvTimeoutError::Timeout) => {
-                        if self.is_over.load(Ordering::Acquire) || Instant::now() >= until {
-                            return Err(0);
-                        }
-                    }
+                    Err(RecvTimeoutError::Timeout) if is_too_late() => return Err(0),
+                    Err(RecvTimeoutError::Timeout) => {}
                 }
             };
             if let Some(message) = parse(text.as_bytes()) {
                 return Ok(message);
             }
         }
+        Err(0)
     }
 }
 
@@ -695,11 +794,12 @@ mod standin;
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Instant;
 
-    use super::standin::{StandIn, TOKEN};
+    use super::standin::{CHATTER, StandIn, TOKEN};
     use super::*;
 
     #[test]
@@ -863,8 +963,15 @@ mod tests {
         let (asking, rx) = send(&server, "slow", None);
         assert_eq!(rx.recv(), Ok(Event::Began("conv-1".into())));
         drop(asking);
+        assert!(is_busy(), "quitting would stop it halfway");
         assert!(rx.recv().is_err(), "nothing comes any more");
         assert_eq!(server.finished(), 1, "it was carried out all the same");
+        // The other tests may have sentences on their way.
+        let start = Instant::now();
+        while is_busy() {
+            assert!(start.elapsed() < Duration::from_secs(30), "all are over");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -880,7 +987,8 @@ mod tests {
             let _ = tx.send(event);
         };
         let _asking = Asking::new(request(), || None, tell);
-        assert_eq!(rx.recv(), Ok(Event::Failed(Failure::Refused)));
+        assert_eq!(rx.recv(), Ok(Event::Failed(Failure::Keychain)));
+        assert_eq!(sum(&[]), Err(Failure::Keychain), "for the settings");
 
         let (tx, rx) = channel();
         let (go, wait) = channel::<()>();
@@ -1132,6 +1240,7 @@ mod tests {
             (State::Bad(lost), true),
             (State::Bad(Failure::Offline), true),
             (State::Bad(Failure::Refused), false),
+            (State::Bad(Failure::Keychain), false),
             (State::Trying, false),
             (State::Good(Way::Only), false),
             // The network may be another one by now.
@@ -1211,6 +1320,10 @@ mod tests {
             "Home Assistant does not accept the token."
         );
         assert_eq!(
+            Failure::Keychain.explain(),
+            "Crust cannot get to the token in your keychain. Unlock the keychain and try again, or enter the token once more."
+        );
+        assert_eq!(
             Failure::Lost.explain(),
             "The connection broke off. Whether Home Assistant has done it is not known."
         );
@@ -1221,5 +1334,131 @@ mod tests {
                 "Oh no. The assistant gave up, and whether it has done anything is not known. The next sentence begins a new conversation."
             );
         }
+    }
+
+    /// Somebody who gives everybody the same answer over HTTP.
+    fn always(answer: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let end = "Content-Length: 0\r\nConnection: close\r\n\r\n";
+        let answer = format!("HTTP/1.1 {answer}\r\n{end}");
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                // What is left unread would cut the answer off.
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn the_token_does_not_follow_to_another_server() {
+        let other = StandIn::start();
+        let port = other.address().rsplit_once(':').unwrap().1.to_string();
+        for scheme in ["http", "ws"] {
+            for name in ["127.0.0.1", "localhost"] {
+                let to = format!("{name}:{port}");
+                let sends = format!("302 Found\r\nLocation: {scheme}://{to}/api/websocket");
+                let asked = always(&sends);
+                let moved = Failure::Moved(asked.clone(), format!("http://{to}"));
+                assert_eq!(check(&[only(&asked)], TOKEN), Err(moved), "{sends}");
+            }
+        }
+        assert_eq!(other.tokens(), 0);
+        // Not every server that one is sent on to is one for conversations.
+        let page = format!("http://{}", always("200 OK"));
+        let asked = always(&format!("302 Found\r\nLocation: {page}/login"));
+        let moved = Failure::Moved(asked.clone(), page);
+        assert_eq!(check(&[only(&asked)], TOKEN), Err(moved));
+    }
+
+    #[test]
+    fn the_token_may_go_to_the_same_server_or_a_safer_connection() {
+        let may = |from: &str, to: &str| {
+            let of = |text: &str| {
+                let url = NSURL::URLWithString(&NSString::from_str(text)).unwrap();
+                Address::of(&url).unwrap()
+            };
+            let asked = of(&Address::parse(from).unwrap().socket());
+            asked.may_lead_to(&of(to))
+        };
+        for (from, to) in [
+            ("ha.local", "http://ha.local:8123/other/websocket"),
+            ("ha.local", "ws://HA.local:8123/api/websocket"),
+            ("ha.local", "https://ha.local/api/websocket"),
+            ("http://ha.local", "ws://ha.local:80/api/websocket"),
+            ("https://ha.local", "wss://ha.local:443/api/websocket"),
+            ("http://[fd00::1]:8123", "https://[fd00::1]/api/websocket"),
+            ("http://münchen.example", "https://münchen.example/api"),
+        ] {
+            assert!(may(from, to), "{from} to {to}");
+        }
+        for (from, to) in [
+            ("ha.local", "http://ha.local/api/websocket"),
+            ("ha.local", "http://ha.local.example.org:8123/api/websocket"),
+            ("ha.local", "https://other.example.org/api/websocket"),
+            ("https://ha.local", "http://ha.local:443/api/websocket"),
+            ("https://ha.local", "https://ha.local:8443/api/websocket"),
+            ("http://[fd00::1]:8123", "http://[fd00::2]:8123/"),
+        ] {
+            assert!(!may(from, to), "{from} to {to}");
+        }
+    }
+
+    #[test]
+    fn says_if_something_else_answers() {
+        for (answer, number) in [
+            ("200 OK", 200),
+            ("401 Unauthorized", 401),
+            ("403 Forbidden", 403),
+            ("404 Not Found", 404),
+            ("502 Bad Gateway", 502),
+        ] {
+            let place = always(answer);
+            let wanted = Failure::Http(place.clone(), number);
+            assert_eq!(check(&[only(&place)], TOKEN), Err(wanted));
+        }
+        let of = |number| Failure::Http("ha.local:8123".into(), number).explain();
+        assert_eq!(
+            of(502),
+            "ha.local:8123 answers, but not like Home Assistant (HTTP 502)."
+        );
+        assert_eq!(
+            of(403),
+            "ha.local:8123 refuses this Mac (HTTP 403). Home Assistant does that after too many wrong tokens, until the address is gone from its file ip_bans.yaml."
+        );
+        assert_eq!(
+            Failure::Moved("ha.local:8123".into(), "https://example.org".into()).explain(),
+            "ha.local:8123 sends Crust on to https://example.org, which does not get the token. If that is your Home Assistant, enter its address."
+        );
+    }
+
+    #[test]
+    fn a_long_answer_arrives() {
+        let answer = "long ".repeat(400_000);
+        let wanted = Event::Done(answer.trim().into());
+        assert!(all("long", None).0.pop() == Some(wanted));
+    }
+
+    #[test]
+    fn nobody_gets_more_time_by_talking() {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let server = StandIn::start();
+            let (_, address) = only(&server.address());
+            let patience = Duration::from_millis(300);
+            let line = Line::sign_in(&address, CHATTER, Arc::default(), patience);
+            let _ = tx.send(line.err());
+            // The reason for a timeout may come after the end, but not anything else.
+            let (_asking, events) = send(&server, "chatter", None);
+            let _ = tx.send(events.iter().last().map(|event| match event {
+                Event::Failed(failure) => failure,
+                other => panic!("{other:?}"),
+            }));
+        });
+        let next = || rx.recv_timeout(Duration::from_secs(5)).expect("it ends");
+        assert!(matches!(next(), Some(Failure::Unreachable(_))));
+        assert_eq!(next(), Some(Failure::Lost));
     }
 }

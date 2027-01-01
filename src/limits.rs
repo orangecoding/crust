@@ -7,7 +7,7 @@
 //! `account/rateLimits/read`.
 
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -181,6 +181,18 @@ pub enum Light {
 }
 
 impl Answer {
+    /// What is known after the next answer. If that one has failed, the last numbers still count.
+    /// Limits that have started over are gone in any case, or somebody would ask for them without
+    /// end.
+    pub fn followed_by(self, next: Answer, now: f64) -> Answer {
+        match (self, next) {
+            (Answer::Known(limits), Answer::Failed) | (_, Answer::Known(limits)) => {
+                Answer::Known(limits.at(now))
+            }
+            _ => next,
+        }
+    }
+
     /// For the settings.
     pub fn explain(self, assistant: Assistant) -> (Light, String) {
         let name = assistant.name();
@@ -271,7 +283,7 @@ const PATIENCE: u32 = 30;
 /// Asks for the limits. Takes about half a second. For `chosen` see `find`.
 pub fn ask(assistant: Assistant, chosen: &str, home: &Path) -> Answer {
     match (find(assistant, chosen, home), assistant) {
-        (Some(program), Assistant::Claude) => ask_claude(&program),
+        (Some(program), Assistant::Claude) => ask_claude(&program, PATIENCE),
         (Some(program), Assistant::Codex) => ask_codex(&program),
         (None, _) if chosen.is_empty() => Answer::NotInstalled,
         (None, _) => Answer::NoProgram,
@@ -290,7 +302,7 @@ pub fn call(program: &Path) -> Command {
     command
 }
 
-fn ask_claude(program: &Path) -> Answer {
+fn ask_claude(program: &Path, patience: u32) -> Answer {
     let mut command = call(program);
     command
         .args(["-p", "/usage"])
@@ -301,17 +313,50 @@ fn ask_claude(program: &Path) -> Answer {
         .env("DISABLE_AUTOUPDATER", "1")
         .stdin(Stdio::null());
     // SAFETY: Only a system call that is allowed between fork and exec. The alarm outlives exec
-    // and ends a program that hangs.
+    // and ends a program that hangs, even if Crust is gone by then.
     unsafe {
-        command.pre_exec(|| {
-            libc::alarm(PATIENCE);
+        command.pre_exec(move || {
+            libc::alarm(patience);
             Ok(())
         });
     }
-    match command.output() {
-        Ok(out) if out.status.success() => read(&out.stdout),
-        _ => Answer::Failed,
+    let until = Instant::now() + Duration::from_secs(patience.into());
+    match output(&mut command, until) {
+        Some(out) => read(&out),
+        None => Answer::Failed,
     }
+}
+
+/// What a program prints, if it ends well and in time. If not, everything it has started is ended
+/// as well, because that could hold on to its output.
+pub fn output(command: &mut Command, until: Instant) -> Option<Vec<u8>> {
+    command.stdout(Stdio::piped()).process_group(0);
+    let mut child = command.spawn().ok()?;
+    let mut replies = Replies {
+        output: child.stdout.take()?,
+        read: Vec::new(),
+        until,
+    };
+    let is_all = loop {
+        match replies.more() {
+            Some(0) => break true,
+            Some(_) => {}
+            None => break false,
+        }
+    };
+    while is_all && Instant::now() < until {
+        match child.try_wait() {
+            Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+            ended => {
+                let is_fine = ended.is_ok_and(|status| status.is_some_and(|s| s.success()));
+                return is_fine.then_some(replies.read);
+            }
+        }
+    }
+    // SAFETY: Its own group. It still exists, since nobody has waited for it.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    let _ = child.wait();
+    None
 }
 
 fn ask_codex(program: &Path) -> Answer {
@@ -372,6 +417,13 @@ impl Replies {
                     return Some(message);
                 }
             }
+            self.more().filter(|n| *n > 0)?;
+        }
+    }
+
+    /// Waits for the next piece and tells how long it is. At the end that is 0.
+    fn more(&mut self) -> Option<usize> {
+        loop {
             let left = self.until.saturating_duration_since(Instant::now());
             let mut file = libc::pollfd {
                 fd: self.output.as_raw_fd(),
@@ -379,13 +431,18 @@ impl Replies {
                 revents: 0,
             };
             // SAFETY: One file that is open for as long as `self`.
-            if unsafe { libc::poll(&mut file, 1, left.as_millis() as i32) } <= 0 {
-                return None;
+            match unsafe { libc::poll(&mut file, 1, left.as_millis() as i32) } {
+                1.. => break,
+                0 => return None,
+                // Some other program has ended, for example, and a signal says so.
+                _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+                _ => return None,
             }
-            let mut piece = [0; 4096];
-            let n = self.output.read(&mut piece).ok().filter(|n| *n > 0)?;
-            self.read.extend_from_slice(&piece[..n]);
         }
+        let mut piece = [0; 4096];
+        let n = self.output.read(&mut piece).ok()?;
+        self.read.extend_from_slice(&piece[..n]);
+        Some(n)
     }
 }
 
@@ -776,5 +833,39 @@ cat
         watch.answered();
         assert!(!watch.is_due(after(329)));
         assert!(watch.is_due(after(330)));
+    }
+
+    #[test]
+    fn nobody_waits_for_what_a_script_has_started() {
+        let home = std::env::temp_dir().join(format!("crust-wrapper-{}", std::process::id()));
+        let program = home.join("claude");
+        write_program(&program, "#!/bin/sh\nsleep 20\necho done\n");
+        let started = Instant::now();
+        assert_eq!(ask_claude(&program, 1), Answer::Failed);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_failed_answer_keeps_what_still_counts() {
+        let used = |resets| {
+            Some(Used {
+                percent: 10.0,
+                resets: Some(resets),
+                minutes: 300,
+            })
+        };
+        let known = |short, long| Answer::Known(Limits { short, long });
+        let before = known(used(100.0), used(900.0));
+        assert_eq!(before.followed_by(Answer::Failed, 50.0), before);
+        // Otherwise the one that is over would be asked for again right away.
+        let after = before.followed_by(Answer::Failed, 200.0);
+        assert_eq!(after, known(None, used(900.0)));
+        assert_eq!(after.followed_by(before, 200.0), after);
+        assert_eq!(after.followed_by(Answer::NoPlan, 200.0), Answer::NoPlan);
+        assert_eq!(
+            Answer::NotAsked.followed_by(Answer::Failed, 200.0),
+            Answer::Failed
+        );
     }
 }

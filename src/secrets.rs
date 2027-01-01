@@ -11,16 +11,37 @@ pub const BLACK: &str = "██████";
 
 /// Returns the text without secrets, and how many there were.
 pub fn black_out(text: &str) -> (String, usize) {
+    let (text, places) = black_out_ends(text, usize::MAX, 0);
+    (text, places.len())
+}
+
+/// The same for a long text of which only so many of the first and the last lines are needed. What
+/// is between them counts if it belongs to a secret of several lines, but it may keep its own.
+/// Returns where in the new text something stands in for a secret.
+pub fn black_out_ends(text: &str, first: usize, last: usize) -> (String, Vec<usize>) {
     let mut found = Vec::new();
     private_keys(text, &mut found);
+    headless_keys(text, &mut found);
     cluster_secrets(text, &mut found);
+    netrc(text, &mut found);
+    // A key of many lines becomes a single one, and then more of them are among the first or the
+    // last ones.
+    let inside = found.iter().map(|r| text[r.clone()].matches('\n').count());
+    let inside: usize = inside.sum();
+    let (first, last) = (first.saturating_add(inside), last.saturating_add(inside));
+    let middle = first..text.lines().count().saturating_sub(last);
     let mut start = 0;
-    for line in text.split_inclusive('\n') {
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        if middle.contains(&i) {
+            start += line.len();
+            continue;
+        }
         let mut here = Vec::new();
         let plain = line.trim_end();
         named(plain, &mut here);
-        options(plain, &mut here);
+        options(plain, SHELLS, &mut here);
         addresses(plain, &mut here);
+        tags(plain, &mut here);
         known_forms(plain, &mut here);
         found.extend(here.into_iter().map(|r| start + r.start..start + r.end));
         start += line.len();
@@ -35,14 +56,16 @@ pub fn black_out(text: &str) -> (String, usize) {
         }
     }
     let mut result = String::new();
+    let mut places = Vec::new();
     let mut from = 0;
     for range in &all {
         result.push_str(&text[from..range.start]);
+        places.push(result.len());
         result.push_str(BLACK);
         from = range.end;
     }
     result.push_str(&text[from..]);
-    (result, all.len())
+    (result, places)
 }
 
 /// What is between the lines around a private key.
@@ -68,23 +91,75 @@ fn private_keys(text: &str, found: &mut Vec<Range<usize>>) {
     }
 }
 
+/// The lines of a private key that began further up than the text does.
+fn headless_keys(text: &str, found: &mut Vec<Range<usize>>) {
+    for (end, sign) in text.match_indices("-----END ") {
+        let label = text[end + sign.len()..].split("-----").next();
+        if !label.is_some_and(|l| l.contains("PRIVATE KEY")) {
+            continue;
+        }
+        let before = &text[..end];
+        let last = before.rfind(sign).unwrap_or(0);
+        if before[last..].contains("-----BEGIN ") {
+            continue;
+        }
+        // In a string all of it can be on one line.
+        let outside = |c: char| c.is_whitespace() || "\"'".contains(c);
+        let mut start = before.trim_end_matches(|c| !outside(c)).len();
+        let mut at = before.rfind('\n').map_or(0, |i| i + 1);
+        for line in before[..at].lines().rev() {
+            let inside = line.trim().trim_start_matches(['-', '>', '|', ' ']);
+            let is_part = |c: char| c.is_ascii_alphanumeric() || "+/=".contains(c);
+            if inside.is_empty() || !inside.chars().all(is_part) {
+                break;
+            }
+            at = before[..at].trim_end_matches(['\r', '\n']).len() - line.len();
+            start = at + line.len() - line.trim_start().len();
+        }
+        found.push(start..start + text[start..end].trim_end().len());
+    }
+}
+
 /// The values of a Kubernetes Secret, which are encoded but not encrypted. Its keys can have any
 /// name.
 fn cluster_secrets(text: &str, found: &mut Vec<Range<usize>>) {
-    let is_kind = |l: &str| {
-        let l = l.replace(['"', '\'', ',', '-'], "");
-        l.split_once(':')
-            .is_some_and(|(k, v)| k.trim() == "kind" && v.trim() == "Secret")
-    };
-    if !text.lines().any(is_kind) {
+    if !["data", "stringData", "kind"]
+        .iter()
+        .any(|w| text.contains(w))
+    {
         return;
     }
-    let mut block: Option<usize> = None;
+    let bare = |l: &str| -> String {
+        let is_part = |c: &char| !c.is_whitespace() && *c != '\\';
+        l.chars().filter(is_part).collect()
+    };
+    let is_secret = |l: &str| bare(l).contains(r#""kind":"Secret""#);
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let (mut has_kind, mut has_secret) = (false, false);
+    // The block, and whether everything in it is a secret. The text can begin in the middle of one.
+    let mut block: Option<(usize, bool)> = None;
+    for line in text.lines().filter(|l| l.contains("kind")) {
+        let own = bare(line).replace(['"', '\'', ',', '-'], "");
+        has_kind |= own.starts_with("kind:") || bare(line).contains(r#""kind":"#);
+        has_secret |= own == "kind:Secret" || is_secret(line);
+        if own == "kind:Secret" && block.is_none() {
+            block = Some((indent(line), true));
+        }
+    }
+    // Without any kind the part that names it may be missing.
+    if has_kind && !has_secret {
+        return;
+    }
     let mut start = 0;
     for line in text.split_inclusive('\n') {
+        if line.contains('{') && (is_secret(line) || !has_kind) {
+            let mut here = Vec::new();
+            secret_in_line(line.trim_end(), has_kind, &mut here);
+            found.extend(here.into_iter().map(|r| start + r.start..start + r.end));
+        }
         let inside = line.trim();
-        let indent = line.len() - line.trim_start().len();
-        if let Some(outer) = block
+        let indent = indent(line);
+        if let Some((outer, is_sure)) = block
             && indent > outer
             && !inside.is_empty()
         {
@@ -93,13 +168,158 @@ fn cluster_secrets(text: &str, found: &mut Vec<Range<usize>>) {
                 None => inside,
             };
             let at = start + line.rfind(value).unwrap_or(0);
-            if !value.ends_with(':') {
+            let text = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+            // Without quotes it can also be a number or a short word.
+            let is_long = value.len() >= 8 && !value.chars().all(|c| c.is_ascii_digit());
+            let is_value = is_sure
+                || text.is_some_and(|t| is_encoded(t, true))
+                || is_long && is_encoded(value, true);
+            if !value.ends_with(':') && is_value {
                 found.push(at..at + value.len());
             }
         } else if !inside.is_empty() {
-            let key = inside.trim_start_matches("- ").replace('"', "");
-            let opens = ["data:", "stringData:", "data: {", "stringData: {"];
-            block = opens.contains(&key.as_str()).then_some(indent);
+            let key = inside.trim_start_matches("- ");
+            let key = key.replace(['"', '\'', ' '], "");
+            let opens = ["data:", "stringData:", "data:{", "stringData:{"];
+            // Many services begin their answers with `data`, and other files have it as well.
+            let is_sure = has_kind || key.starts_with("stringData");
+            block = opens.contains(&key.as_str()).then_some((indent, is_sure));
+        }
+        start += line.len();
+    }
+}
+
+/// The same in JSON on a single line, which can also be a string in other JSON. If nobody has named
+/// a kind, only what looks like the value of a Secret is one.
+fn secret_in_line(line: &str, is_sure: bool, found: &mut Vec<Range<usize>>) {
+    for key in ["data", "stringData"] {
+        for (at, _) in line.match_indices(key) {
+            let Some(before) = line[..at].strip_suffix('"') else {
+                continue;
+            };
+            let level = before.len() - before.trim_end_matches('\\').len();
+            let at = before.len() - level;
+            let mut json = Json { line, at, level };
+            let is_it = json.string().is_some_and(|k| &line[k] == key);
+            if !is_it || !json.takes(':') || !json.takes('{') {
+                continue;
+            }
+            let (values, is_read) = json.values();
+            if is_sure && !is_read {
+                // Whatever this is, it belongs to a Secret.
+                let last = line.rfind('}').filter(|end| *end >= json.at);
+                let end = last.map_or(line.len(), |end| end + 1);
+                found.push(line.find('{').unwrap_or(0)..end);
+                return;
+            }
+            let is_value =
+                |r: &Range<usize>| is_sure || is_encoded(&line[r.clone()], r.end < line.len());
+            found.extend(values.into_iter().filter(is_value));
+        }
+    }
+}
+
+/// Whether it can be a value of a Secret, or the beginning of one.
+fn is_encoded(value: &str, is_complete: bool) -> bool {
+    let is_part = |c: char| c.is_ascii_alphanumeric() || "+/=".contains(c);
+    let is_whole = !is_complete || value.len() % 4 == 0;
+    !value.is_empty() && is_whole && value.chars().all(is_part)
+}
+
+/// Reads JSON on a single line, piece by piece.
+struct Json<'a> {
+    line: &'a str,
+    at: usize,
+    /// How many backslashes are in front of its quotes.
+    level: usize,
+}
+
+impl Json<'_> {
+    /// Goes on behind a sign, if that comes next.
+    fn takes(&mut self, sign: char) -> bool {
+        let rest = self.line[self.at..].trim_start().strip_prefix(sign);
+        if let Some(rest) = rest {
+            self.at = self.line.len() - rest.len();
+        }
+        rest.is_some()
+    }
+
+    /// What is in the quotes that come next. The line can end before the string does.
+    fn string(&mut self) -> Option<Range<usize>> {
+        let rest = self.line[self.at..].trim_start();
+        let quote = rest.trim_start_matches('\\');
+        let inside = quote.strip_prefix('"')?;
+        if rest.len() - quote.len() != self.level {
+            return None;
+        }
+        let start = self.line.len() - inside.len();
+        let end = string_end(inside, '"', self.level).map(|end| start + end);
+        self.at = end.map_or(self.line.len(), |end| {
+            // The second quote can have fewer backslashes than the first one.
+            let quote = self.line[end..].trim_start_matches('\\');
+            self.line.len() - quote.len() + 1
+        });
+        Some(start..end.unwrap_or(self.line.len()))
+    }
+
+    /// The values of an object, and whether all of it was understood. In a Secret they are strings.
+    fn values(&mut self) -> (Vec<Range<usize>>, bool) {
+        let mut values = Vec::new();
+        while !self.takes('}') {
+            if self.string().is_none() || !self.takes(':') {
+                return (values, false);
+            }
+            values.extend(self.string());
+            if !self.takes(',') && !self.line[self.at..].trim_start().starts_with('}') {
+                return (values, false);
+            }
+        }
+        (values, true)
+    }
+}
+
+/// Where a string ends, without its second quote. `level` is how many backslashes are in front of
+/// the first one, as in JSON that is a string in other JSON.
+fn string_end(text: &str, quote: char, level: usize) -> Option<usize> {
+    let mut slashes = 0;
+    let mut from = 0;
+    for (i, c) in text.char_indices() {
+        if c == quote && i >= from {
+            // The shell has no other way to put a quote in quotes.
+            if level == 0 && text[i..].starts_with(r"'\''") {
+                from = i + 4;
+            } else if slashes < level || (slashes - level).is_multiple_of(2 * level + 2) {
+                return Some(i - slashes.min(level));
+            }
+        }
+        slashes = if c == '\\' { slashes + 1 } else { 0 };
+    }
+    None
+}
+
+/// The passwords in a .netrc, on one line or on several. The same words mean nothing anywhere else.
+fn netrc(text: &str, found: &mut Vec<Range<usize>>) {
+    if !text.contains("machine ") {
+        return;
+    }
+    let (mut machine, mut login) = (false, false);
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let words = words(line);
+        for pair in words.chunks(2) {
+            let value = pair.get(1).cloned();
+            match &line[pair[0].clone()] {
+                "machine" => (machine, login) = (value.is_some(), false),
+                "login" => login = machine && value.is_some(),
+                "account" => {}
+                "password" if login => {
+                    found.extend(value.map(|v| start + v.start..start + v.end));
+                }
+                _ => {
+                    (machine, login) = (false, false);
+                    break;
+                }
+            }
         }
         start += line.len();
     }
@@ -160,35 +380,60 @@ fn hint(name: &str) -> Hint {
     Hint::None
 }
 
-/// `NAME=value`, `name: value` and `"name": "value"`.
+/// `NAME=value`, `name: value` and `"name": "value"`, and in PHP `'name' => 'value'` and
+/// `define('NAME', 'value')`.
 fn named(line: &str, found: &mut Vec<Range<usize>>) {
-    for (at, sign) in line.char_indices().filter(|(_, c)| "=:".contains(*c)) {
+    for (at, sign) in line.char_indices().filter(|(_, c)| "=:,".contains(*c)) {
         let before = line[..at].trim_end();
-        let before = before.strip_suffix(['"', '\'']).unwrap_or(before);
+        // JSON in a string has a backslash in front of its quotes.
+        let quoted = before.strip_suffix(['"', '\'']);
+        let before = quoted.map_or(before, |b| b.trim_end_matches('\\'));
         let is_part = |c: char| c.is_alphanumeric() || "_-.".contains(c);
         let start = before.trim_end_matches(is_part).len();
-        let name = before[start..].trim_start_matches('-');
-        let hint = hint(name);
-        if hint == Hint::None {
+        let is_call = || {
+            let open = line[..start].strip_suffix(['"', '\'']);
+            open.is_some_and(|o| o.trim_end().ends_with('('))
+        };
+        if sign == ',' && (quoted.is_none() || !is_call()) {
             continue;
         }
         let rest = &line[at + 1..];
+        let name = before[start..].trim_start_matches('-');
+        // The folder in a shell, but a password in an address or a connection string.
+        let is_pwd = name.eq_ignore_ascii_case("pwd")
+            && sign == '='
+            && !rest.starts_with(char::is_whitespace);
+        let hint = if is_pwd { Hint::Sure } else { hint(name) };
+        if hint == Hint::None {
+            continue;
+        }
+        let arrow = rest.strip_prefix('>').filter(|_| sign == '=');
+        let rest = arrow.unwrap_or(rest);
         // `://`, `::`, `==` and `:=` mean something else.
         if rest.starts_with(['/', ':', '=']) {
             continue;
         }
-        let from = at + 1 + (rest.len() - rest.trim_start().len());
-        let value = &line[from..];
+        let value = rest.trim_start();
+        let from = line.len() - value.len();
         // Everything below or behind it belongs to such a header, whatever is in it.
-        let whole = ["authorization", "cookie", "setcookie"];
-        let short: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
-        let is_header = sign == ':' && whole.contains(&short.to_lowercase().as_str());
+        let short = name.to_lowercase();
+        let is_header = sign == ':'
+            && ["authorization", "cookie"]
+                .iter()
+                .any(|w| short.ends_with(w));
         // In a configuration a value goes on until the end of the line.
         let is_first = line[..start].chars().all(|c| " \t-\"'{".contains(c));
-        let quote = value.chars().next().filter(|c| "\"'".contains(*c));
+        let level = value.len() - value.trim_start_matches('\\').len();
+        let quote = value[level..].chars().next();
+        let quote = quote.filter(|c| "\"'".contains(*c));
+        // Without one it is code.
+        if quote.is_none() && (sign == ',' || arrow.is_some()) {
+            continue;
+        }
         let (skip, length) = if let Some(quote) = quote {
-            let inside = &value[1..];
-            (1, inside.find(quote).unwrap_or(inside.len()))
+            let inside = &value[level + 1..];
+            let end = string_end(inside, quote, level);
+            (level + 1, end.unwrap_or(inside.len()))
         } else if is_header {
             (0, value.find(['"', '\'']).unwrap_or(value.len()))
         } else if sign == ':' && is_first {
@@ -198,6 +443,9 @@ fn named(line: &str, found: &mut Vec<Range<usize>>) {
             (0, value.find(ends).unwrap_or(value.len()))
         };
         let text = &value[skip..skip + length];
+        if is_pwd && text.starts_with(['/', '~']) {
+            continue;
+        }
         if is_harmless(text, hint, sign == ':' && !is_first && quote.is_none()) {
             continue;
         }
@@ -227,51 +475,146 @@ fn is_harmless(value: &str, hint: Hint, in_prose: bool) -> bool {
     hint == Hint::Weak && (digits == value.len() || in_prose && (digits == 0 || value.len() < 8))
 }
 
-/// `--password value`, and the short ones of some programs.
-fn options(line: &str, found: &mut Vec<Range<usize>>) {
-    let mut words = Vec::new();
+/// The words of a command. What is in quotes belongs together, but an apostrophe is no quote.
+fn words(line: &str) -> Vec<Range<usize>> {
+    let mut words: Vec<Range<usize>> = Vec::new();
+    let mut start = None;
     let mut at = 0;
-    for part in line.split_inclusive(char::is_whitespace) {
-        let word = part.trim_end();
-        if !word.is_empty() {
-            words.push(at..at + word.len());
+    while let Some(c) = line[at..].chars().next() {
+        let next = at + c.len_utf8();
+        if c.is_whitespace() {
+            words.extend(start.take().map(|s| s..at));
+            at = next;
+            continue;
         }
-        at += part.len();
+        let before = &line[*start.get_or_insert(at)..at];
+        let opens = before.starts_with('-') || !before.ends_with(char::is_alphanumeric);
+        at = match c {
+            '\\' => next + line[next..].chars().next().map_or(0, char::len_utf8),
+            '"' | '\'' if opens => next + string_end(&line[next..], c, 0).map_or(0, |end| end + 1),
+            _ => next,
+        };
     }
+    words.extend(start.map(|s| s..line.len()));
+    words
+}
+
+/// A word without its quotes. All of it if something follows them, as in `"$USER"123`.
+fn unquoted(line: &str, word: Range<usize>) -> Range<usize> {
+    let inside = in_quotes(line, word.clone());
+    let rest = line.get(inside.end + 1..word.end).unwrap_or_default();
+    match rest.contains(char::is_alphanumeric) {
+        true => word,
+        false => inside,
+    }
+}
+
+/// What is in the quotes of a word. If there is no second one, it goes on in the next line.
+fn in_quotes(line: &str, word: Range<usize>) -> Range<usize> {
+    let text = &line[word.clone()];
+    match text.chars().next().filter(|c| "\"'".contains(*c)) {
+        Some(quote) => {
+            let end = text.rfind(quote).filter(|end| *end > 0);
+            word.start + 1..end.map_or(line.len(), |end| word.start + end)
+        }
+        None => word,
+    }
+}
+
+/// How many shells can be inside of each other in one command. Somewhere this has to end, because a
+/// long line of JSON looks like many thousands of them.
+const SHELLS: usize = 3;
+
+/// `--password value`, and the short ones of some programs.
+fn options(line: &str, shells: usize, found: &mut Vec<Range<usize>>) {
+    let words = words(line);
     let runs = |names: &[&str]| {
         let mut all = words.iter().map(|w| &line[w.clone()]);
         all.any(|w| names.contains(&w.rsplit('/').next().unwrap_or(w)))
     };
     let mysql = runs(&["mysql", "mysqldump", "mysqladmin", "mariadb"]);
+    let mongo = runs(&[
+        "mongo",
+        "mongosh",
+        "mongodump",
+        "mongorestore",
+        "mongoexport",
+        "mongoimport",
+    ]);
     let sshpass = runs(&["sshpass"]);
     let login = runs(&["login"]) && runs(&["docker", "podman", "helm", "oc", "az"]);
+    let redis = runs(&["redis-cli"]);
     let curl = runs(&["curl"]);
     for (i, word) in words.iter().enumerate() {
         let text = &line[word.clone()];
+        if shells > 0
+            && text.contains(char::is_whitespace)
+            && let Some(quote) = text.find(['"', '\''])
+        {
+            // It can be a command for another shell.
+            let inside = in_quotes(line, word.start + quote..word.end);
+            let mut here = Vec::new();
+            options(&line[inside.clone()], shells - 1, &mut here);
+            let start = inside.start;
+            found.extend(here.into_iter().map(|r| start + r.start..start + r.end));
+        }
         let next = words.get(i + 1).cloned();
         let next = next.filter(|n| !line[n.clone()].starts_with('-'));
+        let next = next.map(|n| unquoted(line, n));
         let short = text.strip_prefix("-p").filter(|p| !p.is_empty());
         if (mysql || sshpass) && short.is_some() {
-            found.push(word.start + 2..word.end);
-        } else if (sshpass || login) && text == "-p"
+            found.push(unquoted(line, word.start + 2..word.end));
+        } else if (sshpass || login || mongo) && text == "-p"
+            || redis && text == "-a"
             || text.starts_with("--") && !text.contains('=') && hint(text) == Hint::Sure
             || text == "--token"
         {
             found.extend(next);
         } else if curl
-            && ["-u", "--user"].contains(&text)
-            && let Some(next) = next
-            && let Some((user, _)) = line[next.clone()].split_once(':')
+            && let Some(start) = curl_user(text)
+            && let Some(user) = match start {
+                0 => next,
+                _ => Some(unquoted(line, word.start + start..word.end)),
+            }
+            && let Some((name, _)) = line[user.clone()].split_once(':')
         {
-            found.push(next.start + user.len() + 1..next.end);
+            found.push(unquoted(line, user.start + name.len() + 1..user.end));
         }
     }
+}
+
+/// Where the user and the password begin in an option of curl. 0 if they are the next word.
+fn curl_user(option: &str) -> Option<usize> {
+    for name in ["--user", "--proxy-user"] {
+        match option.strip_prefix(name) {
+            Some("") => return Some(0),
+            Some(rest) if rest.starts_with('=') => return Some(name.len() + 1),
+            _ => {}
+        }
+    }
+    // Short ones without a value can be in front of it, as in `-sSu`.
+    let letters = option.strip_prefix('-')?;
+    let end = letters.find(|c| !"#012346BGIJLMNORSVZafgijklnpqsv".contains(c))?;
+    let is_last = end + 1 == letters.len();
+    letters[end..]
+        .starts_with(['u', 'U'])
+        .then_some(if is_last { 0 } else { end + 2 })
 }
 
 /// `https://user:password@host`.
 fn addresses(line: &str, found: &mut Vec<Range<usize>>) {
     for (at, _) in line.match_indices("://") {
         let start = at + 3;
+        // Whoever knows such an address can write into the channel.
+        if let Some(path) = line[start..].strip_prefix("hooks.slack.com/")
+            && let Some((kind, rest)) = path.split_once('/')
+        {
+            let ends = |c: char| c.is_whitespace() || "\"'<>)".contains(c);
+            let from = line.len() - rest.len();
+            if !kind.contains(ends) {
+                found.push(from..from + rest.find(ends).unwrap_or(rest.len()));
+            }
+        }
         let ends = |c: char| c.is_whitespace() || "/?#\"'<>".contains(c);
         let end = line[start..].find(ends).map_or(line.len(), |e| start + e);
         let Some(length) = line[start..end].rfind('@') else {
@@ -283,6 +626,26 @@ fn addresses(line: &str, found: &mut Vec<Range<usize>>) {
             // Some services take a key for a name.
             None if length >= 20 => found.push(start..start + length),
             None => {}
+        }
+    }
+}
+
+/// `<password>value</password>`.
+fn tags(line: &str, found: &mut Vec<Range<usize>>) {
+    for (end, _) in line.match_indices("</") {
+        let name = &line[end + 2..];
+        let is_part = |c: char| c.is_alphanumeric() || "_-.:".contains(c);
+        let name = &name[..name.find(|c| !is_part(c)).unwrap_or(name.len())];
+        let hint = hint(name);
+        if hint == Hint::None {
+            continue;
+        }
+        let open = line[..end].rfind(&format!("<{name}"));
+        let Some(start) = open.and_then(|o| Some(o + line[o..end].find('>')? + 1)) else {
+            continue;
+        };
+        if !is_harmless(&line[start..end], hint, false) {
+            found.push(start..end);
         }
     }
 }
@@ -343,7 +706,9 @@ fn known_forms(line: &str, found: &mut Vec<Range<usize>>) {
             |(prefix, least): &(&str, usize)| text.starts_with(prefix) && text.len() >= *least;
         // Header, content and signature, all of them encoded JSON at first.
         let is_jwt = text.starts_with("eyJ") && text.matches('.').count() == 2 && text.len() > 40;
-        if is_jwt || has_digit && PREFIXES.iter().any(known) {
+        // Short tokens of Vault can do without a digit.
+        let is_vault = text.starts_with("hvs.") && text.len() >= 24;
+        if is_jwt || is_vault || has_digit && PREFIXES.iter().any(known) {
             found.push(run);
         }
     }
@@ -355,8 +720,12 @@ fn known_forms(line: &str, found: &mut Vec<Range<usize>>) {
             && count(char::is_ascii_lowercase) >= 3
             && count(char::is_ascii_digit) >= 3
             && count(|c| "_-/".contains(*c)) <= 2;
+        // The only ones with an equals sign in the middle.
+        let atlassian = text.find("ATATT").filter(|at| text.len() - at >= 20);
         if is_random {
             found.push(run);
+        } else if let Some(at) = atlassian {
+            found.push(run.start + at..run.end);
         }
     }
 }
@@ -460,5 +829,183 @@ mod tests {
             "{\n  \"data\": {\n    \"a\": ⟦\"aGFsbG8=\"⟧\n  },\n  \"kind\": \"Secret\",\n  \"type\": \"Opaque\"\n}",
         );
         check("data:\n  color: blue\nkind: ConfigMap\n");
+    }
+
+    #[test]
+    fn a_secret_of_a_cluster_on_one_line() {
+        check(
+            r#"{"apiVersion":"v1","data":{"pin":"⟦NDcxMQ==⟧","smtp":"⟦Z2VoZWlt⟧"},"kind":"Secret","type":"Opaque"}"#,
+        );
+        check(
+            r#"{"kind": "Secret", "metadata": {"name": "web"}, "stringData": {"pin": "⟦say \"made up\", {}⟧"}}"#,
+        );
+        // What `kubectl apply` leaves behind, in YAML and as a string in JSON.
+        check(
+            "apiVersion: v1\ndata:\n  pin: ⟦NDcxMQ==⟧\nkind: Secret\nmetadata:\n  annotations:\n    last-applied: |\n      {\"data\":{\"pin\":\"⟦NDcxMQ==⟧\"},\"kind\":\"Secret\"}\n  name: web\n",
+        );
+        check(
+            r#"  "last-applied": "{\"data\":{\"pin\":\"⟦NDcxMQ==⟧\"},\"kind\":\"Secret\",\"name\":\"web\"}\n","#,
+        );
+        check(
+            r#"  "nested": "{\"kind\":\"Secret\",\"stringData\":{\"pin\":\"⟦a \\\"quote\\\" in it⟧\",\"b\":\"⟦c⟧\"}}""#,
+        );
+        // Cut off, or something that does not belong there: then all of it goes.
+        check(r#"x ⟦{"metadata":{},"kind":"Secret","data":{"pin":"NDcx⟧"#);
+        check(r#"x ⟦{"kind":"Secret","data":{"pin":["made up"]}}⟧ y"#);
+        check(r#"{"kind":"Secret","type":"Opaque"}"#);
+        check(r#"{"data":{"color":"blue"},"kind":"ConfigMap"}"#);
+        check(
+            "{\"data\":{\"color\":\"blue\"},\"kind\":\"ConfigMap\"}\n  \"data\": {\n    \"a\": \"blue\"\n",
+        );
+    }
+
+    #[test]
+    fn the_part_that_names_the_kind_is_missing() {
+        check(
+            "$ kubectl get secret web -o yaml | head -4\napiVersion: v1\ndata:\n  pin: ⟦NDcxMQ==⟧",
+        );
+        check("stringData:\n  pin: ⟦made up words⟧\n");
+        check("{\n    \"data\": {\n        \"pin\": ⟦\"NDcxMQ==\"⟧,\n");
+        check(r#"{"apiVersion":"v1","data":{"pin":"⟦NDcxMQ==⟧","smtp":"⟦Z2Vob⟧"#);
+        // What any other service answers.
+        check("{\n  \"data\": {\n    \"title\": \"two words\",\n    \"count\": 1234\n  }\n}");
+        check(r#"{"data":{"user":{"name":"Ann Example"}}}"#);
+    }
+
+    #[test]
+    fn a_secret_that_began_further_up() {
+        check("  pin: ⟦NDcxMQ==⟧\n  smtp: ⟦Z2VoZWlt⟧\nkind: Secret\nmetadata:\n  name: web\n");
+        check("        \"pin\": ⟦\"NDcxMQ==\"⟧\n    },\n    \"kind\": \"Secret\",\n");
+        check("  color: blue\nkind: ConfigMap\n");
+    }
+
+    #[test]
+    fn a_key_without_its_first_line() {
+        check("$ tail -3 id\n⟦MIIEvQ+/\nabc=⟧\n-----END PRIVATE KEY-----\n$ ls");
+        check("  key: |\n    ⟦MIIEvQ\n    abc⟧\n    -----END RSA PRIVATE KEY-----\n");
+        check(r#""⟦MIIEvQ\nabc\n⟧-----END PRIVATE KEY-----\n""#);
+        check("MIIEvQ\nabc=\n-----END CERTIFICATE-----");
+        check(
+            "-----BEGIN PRIVATE KEY-----\n⟦abc⟧\n-----END PRIVATE KEY-----\n⟦def⟧\n-----END PRIVATE KEY-----",
+        );
+    }
+
+    #[test]
+    fn passwords_behind_options() {
+        for line in [
+            "curl -sSu me:⟦made-up⟧ https://example.com",
+            "curl -ume:⟦made-up⟧ https://example.com",
+            "curl --user=me:⟦made-up⟧ https://example.com",
+            "curl -x proxy:3128 --proxy-user me:⟦made-up⟧ https://example.com",
+            "curl -u 'me:⟦made up words⟧' https://example.com",
+            "curl -u me:\"⟦made up⟧\" https://example.com",
+            "psql --password '⟦made up words⟧' shop",
+            r#"psql --password "⟦made \"up\" words⟧" shop"#,
+            r"psql --password '⟦it'\''s made up⟧' shop",
+            "sshpass -p '⟦made up words⟧' ssh web1",
+            "mysql -u root -p'⟦made up words⟧' shop",
+            "redis-cli -h db -a ⟦made-up⟧ ping",
+            "mongosh -u me -p ⟦made-up⟧ shop",
+            // The command is for another shell.
+            "ssh web1 \"mysql -u root -p⟦made-up⟧ shop\"",
+            "run(\"psql --password ⟦made-up⟧ shop\")",
+            "I don't know, psql --password ⟦made-up⟧ isn't right",
+            // The rest is in the next line.
+            "psql --password '⟦made up⟧",
+        ] {
+            check(line);
+        }
+    }
+
+    #[test]
+    fn values_in_other_forms() {
+        for line in [
+            "> Proxy-Authorization: ⟦Basic bWU6bWFkZS11cA==⟧",
+            r#"DB_PASSWORD="⟦made\"up⟧""#,
+            r#"  "password": "⟦made \"up\"⟧","#,
+            r#""{\"user\":\"me\",\"password\":\"⟦made-up⟧\"}""#,
+            "Server=db;User Id=sa;Pwd=⟦made-up⟧;",
+            "https://example.com/?user=me&pwd=⟦made-up⟧",
+            "<user>me</user><password>⟦made up⟧</password>",
+            "  'password' => '⟦made-up⟧',",
+            "define('DB_PASSWORD', '⟦made-up⟧');",
+            "define( \"DB_PASSWORD\", \"⟦made-up⟧\" );",
+            "machine example.com login me password ⟦made-up⟧",
+            "machine example.com\n  login me\n  password ⟦made-up⟧\n",
+            "post to https://hooks.slack.com/services/⟦T0MADE0UP/B0MADE0UP/madeUpMadeUp⟧ now",
+            "token    ⟦hvs.madeUpMadeUpMadeUpMa⟧",
+            "using ⟦ATATT3xMade_Up-Made_Up-Made_Up=0A1B2C3D⟧ now",
+        ] {
+            check(line);
+        }
+        for line in [
+            "PWD=/Users/me/dev",
+            "export PWD=\"/Users/me/dev\"",
+            "let pwd = env::current_dir();",
+            "pwd: print the name of the folder",
+            "FATAL: password authentication failed for user me",
+            "the machine asked for a login and a password twice",
+            "  password authentication is off",
+            "\"password\" => check(value),",
+            "fn read(a: Option<Password>) -> Vec<Secret> {",
+            "<password></password>",
+            "const NAMES: [&str; 2] = [\"password\", \"secret\"];",
+            "docker run -p 8080:80 -u me:staff web",
+            "grep -a password file",
+            "mkdir -p 'two words'",
+            "curl -u me https://example.com",
+            "curl -Xu me:staff",
+            "see https://hooks.slack.com/services for more",
+            "the host hvs.example.com",
+        ] {
+            check(line);
+        }
+    }
+
+    #[test]
+    fn a_string_can_be_cut_off_in_front_of_its_second_quote() {
+        let line = r#"level=error body="{\"data\":{\"user\":\"Ann Exam""#;
+        for end in ["", "é", " x", "\\", "}"] {
+            black_out(&format!("{line}{end}"));
+        }
+    }
+
+    #[test]
+    fn a_long_line_takes_no_longer_than_many_short_ones() {
+        let pairs = (0..8000).map(|i| format!("\"k{i}\":\"some text {i}\""));
+        let line = format!("{{{}}}", pairs.collect::<Vec<_>>().join(","));
+        let start = std::time::Instant::now();
+        assert_eq!(black_out(&line).0, line);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        check("ssh web \"sh -c 'mysql -p⟦geheim⟧ shop'\"");
+    }
+
+    #[test]
+    fn what_moves_up_behind_a_key_is_looked_at() {
+        let key = "x7Gq".repeat(16) + "\n";
+        let key = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}-----END PRIVATE KEY-----\n",
+            key.repeat(30)
+        );
+        let passwords = "PASSWORD=geheim1\n".repeat(40);
+        let text = format!("{key}{passwords}{}", "a line\n".repeat(400));
+        let (black, _) = black_out_ends(&text, 20, 60);
+        let first: Vec<_> = black.lines().take(20).collect();
+        assert!(!first.join("\n").contains("geheim1"), "{first:?}");
+    }
+
+    #[test]
+    fn a_password_can_go_on_behind_the_quotes() {
+        check("mysql --password ⟦\"$USER\"geheim⟧ shop");
+        check("mysql --password \"⟦geheim⟧\", and more");
+    }
+
+    #[test]
+    fn data_is_often_something_else() {
+        check(
+            "action: light.turn_on\ndata:\n  brightness: 120\n  color: blue\n  since: 20270101\n",
+        );
+        check("volumes:\n  data:\n    driver: local\n");
+        check("data:\n  user: ⟦bWUgYW5kIHlvdQ==⟧\n");
     }
 }

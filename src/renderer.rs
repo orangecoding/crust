@@ -18,6 +18,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSString, ns_string};
 use objc2_metal::*;
+use unicode_width::UnicodeWidthChar;
 
 use crate::font::FontSet;
 use crate::syntax::Page;
@@ -181,6 +182,8 @@ pub struct Renderer {
     images: Atlas,
     quads: Vec<Quad>,
     text: Vec<Quad>,
+    /// What is behind all of it in the prepared frame.
+    background: Rgb,
 }
 
 impl Gpu {
@@ -257,6 +260,7 @@ impl Renderer {
             glyphs: HashMap::new(),
             quads: Vec::new(),
             text: Vec::new(),
+            background: Theme::GLAS.bg,
         })
     }
 
@@ -280,23 +284,31 @@ impl Renderer {
     /// the terminal before waiting for the GPU.
     pub fn prepare<T: EventListener>(&mut self, term: &Term<T>, look: &Look) {
         self.layout(term, look);
-        if self.masks.full || self.images.full {
+        // A screen full of emoji needs more than one step.
+        while self.masks.full || self.images.full {
             let grow = |a: &Atlas| match a.shelf.size {
                 size if a.full => (size * 2).clamp(256, 4096),
                 size => size,
             };
-            self.reset_atlases(grow(&self.masks), grow(&self.images));
+            let before = (self.masks.shelf.size, self.images.shelf.size);
+            let sizes = (grow(&self.masks), grow(&self.images));
+            self.reset_atlases(sizes.0, sizes.1);
             self.layout(term, look);
+            if sizes == before {
+                // More than this does not fit.
+                break;
+            }
         }
     }
 
     fn layout<T: EventListener>(&mut self, term: &Term<T>, look: &Look) {
         self.quads.clear();
         self.text.clear();
-        let theme = look.theme;
         let (cw, ch) = (self.fonts.cell_width as f32, self.fonts.cell_height as f32);
         let (px, py) = look.padding;
         let content = term.renderable_content();
+        let theme = &in_use(look.theme, content.colors);
+        self.background = theme.bg;
         let offset = content.display_offset as i32;
         let cursor = content.cursor;
         let cursor_row = cursor.point.line.0 + offset;
@@ -522,15 +534,22 @@ impl Renderer {
         let (cw, ch) = (self.fonts.cell_width as f32, self.fonts.cell_height as f32);
         let top = y + self.fonts.underline_top() as f32;
         let t = self.fonts.underline as f32;
-        for c in text.chars() {
-            // Everything from Hangul on is wide enough to need two cells.
-            let wide = c >= '\u{1100}';
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            // The same widths as in the grid, where the text ends up. Accents belong to the letter.
+            let wide = match c.width() {
+                Some(1) => false,
+                Some(2) => true,
+                _ => continue,
+            };
+            let marks = std::iter::from_fn(|| chars.next_if(|c| c.width() == Some(0)));
+            let marks: Box<[char]> = marks.collect();
             let w = if wide { 2.0 * cw } else { cw };
             self.text.push(solid(x, y, w, ch, theme.bg));
             self.glyph(
                 GlyphKey {
                     c,
-                    marks: None,
+                    marks: (!marks.is_empty()).then_some(marks),
                     bold: false,
                     italic: false,
                     wide,
@@ -552,7 +571,7 @@ impl Renderer {
     ) -> Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         let a = look.opacity;
         let part = |v: u8| v as f64 / 255.0 * a;
-        let Rgb(r, g, b) = look.theme.bg;
+        let Rgb(r, g, b) = self.background;
 
         let pass = MTLRenderPassDescriptor::new();
         let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
@@ -681,6 +700,16 @@ fn solid(x: f32, y: f32, w: f32, h: f32, color: Rgb) -> Quad {
 
 fn rgb(c: alacritty_terminal::vte::ansi::Rgb) -> Rgb {
     Rgb(c.r, c.g, c.b)
+}
+
+/// The theme with the colors that a program has asked for instead.
+fn in_use(theme: &Theme, overrides: &Colors) -> Theme {
+    let color = |name: NamedColor, usual| overrides[name].map_or(usual, rgb);
+    Theme {
+        fg: color(NamedColor::Foreground, theme.fg),
+        bg: color(NamedColor::Background, theme.bg),
+        ..theme.clone()
+    }
 }
 
 /// Looks a color up. Programs can redefine palette entries, those take precedence.

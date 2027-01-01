@@ -84,6 +84,10 @@ impl Walk {
 
     /// Looks where the cursor is and says what to do.
     pub fn next<T>(&mut self, term: &Term<T>) -> Next {
+        // The window can have become smaller on the way.
+        if self.target.line > term.bottommost_line() || self.target.column > term.last_column() {
+            return Next::Stop;
+        }
         let cursor = term.grid().cursor.point;
         let mut stuck = false;
         if let Some(before) = self.before {
@@ -184,17 +188,20 @@ impl Walk {
             line.extend((0..term.columns()).map(|c| Look::of(&row[Column(c)])));
         }
         let from = place(cursor.line, cursor.column);
-        let mut end = line.iter().rposition(|l| *l != Look::Blank);
-        while self.program == Program::Shell && end.is_some_and(|e| line[e] == Look::Proposal) {
-            end = end.filter(|e| *e > from).map(|e| e - 1);
+        let end = line.iter().rposition(|l| *l != Look::Blank);
+        let mut end = end.map_or(0, |e| e + 1);
+        if self.program == Program::Shell {
+            // What the shell proposes begins at the cursor or behind it, and can contain blanks.
+            let cells = rows.clone().flat_map(|row| &term.grid()[Line(row)][..]);
+            let proposal = cells.skip(from).position(is_gray);
+            end = end.min(proposal.map_or(end, |p| from + p));
         }
         let row = if rows.contains(&self.target.line.0) {
             self.target.line
         } else {
             cursor.line
         };
-        let end = end.map_or(0, |e| e + 1).max(from);
-        let mut to = place(row, self.target.column).min(end);
+        let mut to = place(row, self.target.column).min(end.max(from));
         while to > 0 && line.get(to) == Some(&Look::Half) {
             to -= 1;
         }
@@ -219,15 +226,19 @@ impl Look {
             Look::Half
         } else if matches!(cell.c, ' ' | '\t') {
             Look::Blank
-        } else if matches!(
-            cell.fg,
-            Color::Named(NamedColor::BrightBlack) | Color::Indexed(8)
-        ) {
+        } else if is_gray(cell) {
             Look::Proposal
         } else {
             Look::Character
         }
     }
+}
+
+fn is_gray(cell: &Cell) -> bool {
+    matches!(
+        cell.fg,
+        Color::Named(NamedColor::BrightBlack) | Color::Indexed(8)
+    )
 }
 
 /// How many key presses lead from one place in a line to the other. With `tabs` it can be too few,
@@ -282,6 +293,10 @@ fn is_text<T>(term: &Term<T>, program: Program, row: Line) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::Config;
+    use alacritty_terminal::term::test::TermSize;
+    use alacritty_terminal::vte::ansi::Processor;
 
     #[test]
     fn a_tab_is_one_press() {
@@ -302,5 +317,55 @@ mod tests {
         assert_eq!(presses(&line, 16, 19, true), 3, "too short for a tab");
         let wide = [Look::Character, Look::Half, Look::Character, Look::Half];
         assert_eq!(presses(&wide, 0, 4, true), 2);
+    }
+
+    fn printed(text: &str) -> Term<VoidListener> {
+        let mut term = Term::new(Config::default(), &TermSize::new(40, 10), VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, text.as_bytes());
+        term
+    }
+
+    fn at(line: i32, column: usize) -> Point {
+        Point::new(Line(line), Column(column))
+    }
+
+    #[test]
+    fn a_window_that_gets_smaller_ends_the_walk() {
+        let text: String = (0..9).map(|n| format!("line {n}\r\n")).collect();
+        let vim = printed(&format!("\x1b[?1049h\x1b[H{text}\x1b[H"));
+        let shell = printed("> echo some more words\x1b[3G");
+        for (mut term, program, target) in [
+            (vim, Program::Vim, at(7, 3)),
+            (shell, Program::Shell, at(0, 15)),
+        ] {
+            let mut walk = Walk::new(&term, program, target).unwrap();
+            assert!(matches!(walk.next(&term), Next::Press(_)), "{program:?}");
+            term.resize(TermSize::new(12, 4));
+            assert_eq!(walk.next(&term), Next::Stop, "{program:?}");
+        }
+    }
+
+    #[test]
+    fn a_click_accepts_nothing_the_shell_proposes() {
+        // Typed is only "echo", the cursor is back behind it.
+        let ends = |proposal: &str, right: &str| {
+            let (gray, plain) = ("\x1b[90m", "\x1b[39m");
+            let text = format!("> echo{gray}{proposal}{plain}\x1b[36G{right}\x1b[7G");
+            let term = printed(&text);
+            let mut walk = Walk::new(&term, Program::Shell, at(0, 30)).unwrap();
+            walk.next(&term) == Next::Stop
+        };
+        assert!(ends("-it", ""));
+        assert!(ends(" hello big world", ""));
+        assert!(ends("-it", "12:30"));
+        assert!(ends(" hello big world", "12:30"));
+
+        let term = printed("> echo hello\x1b[90m big world\x1b[39m\x1b[7G");
+        let mut walk = Walk::new(&term, Program::Shell, at(0, 30)).unwrap();
+        let Next::Press(keys) = walk.next(&term) else {
+            panic!("it can go on")
+        };
+        assert_eq!(keys, b"\x1b[C".repeat(6), "up to where it begins");
     }
 }

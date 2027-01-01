@@ -21,6 +21,20 @@ pub struct Place {
     pub directory: PathBuf,
 }
 
+impl Place {
+    /// Whether kubectl would do the same in both. The folder only matters if a path begins there.
+    pub fn is_same(&self, other: &Place) -> bool {
+        let mut files = self.kubeconfig.split(':').filter(|f| !f.is_empty());
+        let is_relative = files.any(|f| !f.starts_with('/'));
+        let here = if is_relative { self } else { other };
+        *other
+            == Place {
+                directory: here.directory.clone(),
+                ..self.clone()
+            }
+    }
+}
+
 /// The worst comes first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Health {
@@ -132,6 +146,18 @@ impl Pod {
         }
         name.split_at(end)
     }
+
+    /// Whether it has done its work once it has ended. What belongs to a deployment or has a fixed
+    /// number starts again, and so does whatever has done that before.
+    fn is_job(&self) -> bool {
+        let is_number = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+        let parts: Vec<&str> = self.parts().1.split('-').skip(1).collect();
+        match parts[..] {
+            [middle, _] => is_number(middle),
+            [last] if is_number(last) && last.len() <= 3 => false,
+            _ => self.restarts == "0",
+        }
+    }
 }
 
 /// Reads the table that kubectl prints: the pods, those with a problem first, and how many have
@@ -165,23 +191,24 @@ pub fn read(table: &str) -> Option<(Vec<Pod>, usize)> {
             String::from_iter(&line[start..end]).trim().to_string()
         };
         let (status, ready) = (cell(2), cell(1));
-        if status == "Completed" {
-            finished += 1;
-            continue;
-        }
         // It ends up in commands, so it must not be anything else than a name.
         let Some(name) = Some(cell(0)).filter(|n| is_name(n)) else {
             strange += 1;
             continue;
         };
-        pods.push(Pod {
+        let pod = Pod {
             name,
             restarts: cell(3).replace(" (", " · ").replace(')', ""),
             age: cell(4),
             health: health(&status, &ready),
             status,
             ready,
-        });
+        };
+        if pod.status == "Completed" && pod.is_job() {
+            finished += 1;
+        } else {
+            pods.push(pod);
+        }
     }
     pods.sort_by(|a, b| (a.health, &a.name).cmp(&(b.health, &b.name)));
     let is_strange = pods.is_empty() && finished == 0 && strange > 0;
@@ -195,7 +222,7 @@ fn health(status: &str, ready: &str) -> Health {
     match status {
         "Running" if is_ready => Health::Good,
         "Running" | "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating"
-        | "NotReady" | "SchedulingGated" => Health::Waiting,
+        | "NotReady" | "SchedulingGated" | "Completed" => Health::Waiting,
         _ if step.starts_with(|c: char| c.is_ascii_digit()) => Health::Waiting,
         _ => Health::Broken,
     }
@@ -213,10 +240,19 @@ impl Failure {
         }
     }
 
-    /// Finds out from the messages of kubectl what is wrong. The last one counts.
+    /// Finds out from the messages of kubectl what is wrong. The last one counts, but below it there
+    /// can be advice from the program that signs in.
     pub fn of(complaint: &str) -> Failure {
-        let last = complaint.lines().rev().map(str::trim);
-        let Some(line) = last.into_iter().find(|l| !l.is_empty()) else {
+        const ERRORS: [&str; 4] = [
+            "error: ",
+            "Error from server",
+            "Unable to connect to the server",
+            "The connection to the server",
+        ];
+        let is_error = |l: &&str| ERRORS.iter().any(|e| l.starts_with(e));
+        let mut lines = complaint.lines().rev().map(str::trim);
+        let last = lines.clone().find(is_error);
+        let Some(line) = last.or_else(|| lines.find(|l| !l.is_empty())) else {
             return Failure::Other("It ended without an answer".into());
         };
         // Something like "E1229 19:00:01.000000 812 memcache.go:265] ".
@@ -246,6 +282,7 @@ impl Failure {
             "Unable to connect to the server",
             "The connection to the server",
             "i/o timeout",
+            "handshake timeout",
             "no such host",
             "connection refused",
             "no route to host",
@@ -337,8 +374,8 @@ impl PodList {
 
     fn count(&self) -> String {
         let all = match self.pods.len() {
-            0 if self.finished > 0 => return "nothing is running".into(),
-            0 => return "no pods in this namespace".into(),
+            0 if self.finished > 0 => "nothing is running".into(),
+            0 => "no pods in this namespace".into(),
             1 => "1 pod".into(),
             n => format!("{n} pods"),
         };
@@ -621,6 +658,7 @@ worker-6c7b9d4f88-q9zrt     0/1     Pending            0              4m
             assert_eq!(super::read(nothing), Some((vec![], 0)), "{nothing:?}");
         }
         let done = wide.replace("Running  ", "Completed");
+        let done = done.replace("redis-0  ", "migration");
         assert_eq!(super::read(&done), Some((vec![], 1)));
         for other in ["NAME READY\n", "pod/redis-0\n", "Welcome!\n"] {
             assert_eq!(super::read(other), None, "{other:?}");
@@ -898,5 +936,103 @@ worker-6c7b9d4f88-q9zrt     0/1     Pending            0              4m
         );
         let plain: String = of(Ink::Plain).concat();
         assert!(plain.contains("Pod") && plain.contains("web"), "{plain}");
+    }
+
+    #[test]
+    fn only_jobs_are_ever_finished() {
+        let read = |name: &str, restarts: &str| {
+            let title = "NAME                       READY   STATUS      RESTARTS      AGE";
+            let row = format!("{name:<26} 0/1     Completed   {restarts:<13} 9h");
+            super::read(&format!("{title}\n{row}\n")).unwrap()
+        };
+        for (name, restarts) in [
+            ("backup-28371920-zk2vx", "0"),
+            // Only digits that could be in a version as well, and it took two attempts.
+            ("backup-28472952-zk2vx", "1 (2m ago)"),
+            ("migration-q9zrt", "0"),
+            ("migration", "0"),
+            ("migration-2024", "0"),
+        ] {
+            assert_eq!(read(name, restarts), (vec![], 1), "{name}");
+        }
+        for (name, restarts) in [
+            ("web-7d9f8c6b5-x2k4p", "0"),
+            ("web-7d9f8c6b5-x2k4p", "4 (20s ago)"),
+            ("redis-0", "0"),
+            ("fluentd-q9zrt", "2 (1m ago)"),
+        ] {
+            let (pods, finished) = read(name, restarts);
+            assert_eq!((pods.len(), finished), (1, 0), "{name}");
+            assert_eq!(
+                pods[0].health,
+                Health::Waiting,
+                "it is about to start again"
+            );
+        }
+        // The selection stays, and so Return does not show the logs of another one.
+        let mut list = list();
+        list.step(3);
+        let again = TABLE.replace(
+            "2/2     Running            1 ",
+            "0/2     Completed          2 ",
+        );
+        list.hear(Ok(super::read(&again).unwrap()));
+        assert_eq!(list.chosen().unwrap().parts().0, "checkout");
+    }
+
+    #[test]
+    fn advice_is_not_the_error() {
+        let error = "getting credentials: exec: executable gke-gcloud-auth-plugin not found";
+        let complaint = format!(
+            "E1229 19:00:01.0 8 memcache.go:265] couldn't get current server API group list: x\n\
+             Unable to connect to the server: {error}\n\n\
+             It looks like you are trying to use a client-go credential plugin that is not installed.\n\n\
+             To learn more about this feature, consult the documentation available at:\n      \
+             https://kubernetes.io/docs/reference/access-authn-authz/authentication/#client-go-credential-plugins\n"
+        );
+        let expected = format!("Unable to connect to the server: {error}");
+        assert_eq!(Failure::of(&complaint), Failure::SignedOut(expected));
+        let other = "The config is broken\nhttps://example.com/help";
+        assert_eq!(
+            Failure::of(other),
+            Failure::Other("https://example.com/help".into())
+        );
+    }
+
+    #[test]
+    fn an_empty_list_can_be_outdated_too() {
+        for (finished, note) in [(0, "no pods in this namespace"), (2, "nothing is running")] {
+            let mut list = list();
+            list.hear(Ok((vec![], finished)));
+            assert_eq!(list.note(), format!("on eu-prod \u{b7} {note}"));
+            list.hear(Err(Failure::Unreachable("i/o timeout".into())));
+            let late = format!("on eu-prod \u{b7} {note}, but it does not answer any more");
+            assert_eq!(list.note(), late);
+            list.hear(Err(Failure::SignedOut("Unauthorized".into())));
+            let out = format!("on eu-prod \u{b7} {note}, but you are not signed in any more");
+            assert_eq!(list.note(), out);
+        }
+    }
+
+    #[test]
+    fn the_folder_matters_for_paths_that_begin_there() {
+        let place = |kubeconfig: &str, directory: &str| Place {
+            kubeconfig: kubeconfig.into(),
+            directory: directory.into(),
+            ..Place::default()
+        };
+        for (kubeconfig, is_same) in [
+            ("", true),
+            ("/a:/b", true),
+            (":/a:", true),
+            ("dev", false),
+            ("/a:dev", false),
+            ("~/dev", false),
+        ] {
+            let (here, there) = (place(kubeconfig, "/x"), place(kubeconfig, "/y"));
+            assert_eq!(here.is_same(&there), is_same, "{kubeconfig}");
+            assert!(here.is_same(&here));
+            assert!(!here.is_same(&place("/other", "/x")));
+        }
     }
 }

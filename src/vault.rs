@@ -6,10 +6,19 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 const SECURITY: &str = "/usr/bin/security";
 const ACCOUNT: &str = "token";
+
+/// What that program ends with if there is no such entry.
+const NOT_FOUND: i32 = 44;
+
+/// Whether this can be a token. Nothing else is stored.
+pub fn is_token(text: &str) -> bool {
+    let fits = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    !text.is_empty() && text.chars().all(fits)
+}
 
 /// One entry in the keychain.
 #[derive(Clone)]
@@ -35,29 +44,29 @@ impl Vault {
         }
     }
 
-    fn call(&self, action: &str, options: &[&str]) -> Option<String> {
-        let out = Command::new(SECURITY)
+    fn call(&self, action: &str, options: &[&str]) -> Option<Output> {
+        Command::new(SECURITY)
             .args([action, "-s", &self.service, "-a", ACCOUNT])
             .args(options)
             .args(&self.keychain)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-            .ok()?;
-        let text = String::from_utf8(out.stdout).ok()?;
-        out.status.success().then_some(text)
+            .ok()
     }
 
+    /// This and the others take as long as the user does if the keychain is locked.
     pub fn read(&self) -> Option<String> {
-        let token = self.call("find-generic-password", &["-w"])?;
-        Some(token.trim().into()).filter(|t: &String| !t.is_empty())
+        let out = self.call("find-generic-password", &["-w"])?;
+        let token = String::from_utf8(out.stdout).ok()?;
+        let is_there = out.status.success() && !token.trim().is_empty();
+        is_there.then(|| token.trim().into())
     }
 
-    /// Returns whether it is there now. What cannot be a token is not stored.
+    /// Returns whether it is there now.
     pub fn save(&self, token: &str) -> bool {
         let token = token.trim();
-        let fits = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-        if token.is_empty() || !token.chars().all(fits) {
+        if !is_token(token) {
             return false;
         }
         let keychain = match &self.keychain {
@@ -84,22 +93,30 @@ impl Vault {
         is_written && self.read().as_deref() == Some(token)
     }
 
-    pub fn remove(&self) {
-        self.call("delete-generic-password", &[]);
+    /// Returns whether there is none any more.
+    pub fn remove(&self) -> bool {
+        let out = self.call("delete-generic-password", &[]);
+        out.is_some_and(|o| o.status.success() || o.status.code() == Some(NOT_FOUND))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
     /// A keychain of its own. The one of the user stays out of it.
     struct Temporary(PathBuf);
 
     impl Temporary {
         fn new() -> Temporary {
+            Temporary::within(&std::env::temp_dir())
+        }
+
+        fn within(folder: &Path) -> Temporary {
             let name = format!("crust-vault-{}.keychain-db", std::process::id());
-            let path = std::env::temp_dir().join(name);
+            let path = folder.join(name);
             let made = Command::new(SECURITY)
                 .args(["create-keychain", "-p", "x"])
                 .arg(&path)
@@ -129,12 +146,34 @@ mod tests {
         assert!(vault.save("second"));
         assert_eq!(vault.read().as_deref(), Some("second"));
         for bad in ["", "two words", "a\"b", "a\nb", "····"] {
-            assert!(!vault.save(bad), "{bad}");
+            assert!(!is_token(bad) && !vault.save(bad), "{bad}");
         }
         assert_eq!(vault.read().as_deref(), Some("second"));
-        vault.remove();
+        assert!(vault.remove());
         assert_eq!(vault.read(), None);
+        assert!(vault.remove(), "there is nothing left to remove");
         let nowhere = Vault::within("Crust Test", "/no/such.keychain".into());
         assert!(!nowhere.save("token"));
+    }
+
+    #[test]
+    fn notices_a_keychain_that_refuses() {
+        let folder = std::env::temp_dir().join(format!("crust-vault-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let allow = |mode: u32| {
+            std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+        };
+        let temporary = Temporary::within(&folder);
+        let vault = Vault::within("Crust Test", temporary.0.clone());
+        assert!(vault.save("first"));
+        // A keychain is written anew with every change, which is not possible here.
+        allow(0o500);
+        let (is_saved, is_removed) = (vault.save("second"), vault.remove());
+        allow(0o700);
+        assert!(is_token("second") && !is_saved);
+        assert!(!is_removed);
+        assert_eq!(vault.read().as_deref(), Some("first"));
+        drop(temporary);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

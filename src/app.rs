@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use alacritty_terminal::event::Event;
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -20,7 +20,7 @@ use crate::askline::AskLine;
 use crate::config::{Animation, FONT_SIZES, Settings};
 use crate::effects::{self, Toggle};
 use crate::git;
-use crate::home::{self, Address};
+use crate::home::{self, Address, Home};
 use crate::homeline::HomeLine;
 use crate::hotkey::{self, Hotkey, Registration};
 use crate::install::{self, Failure, Installed, Ready};
@@ -38,7 +38,7 @@ use crate::profile;
 use crate::renderer;
 use crate::searchline::{self, SearchLine};
 use crate::secure::SecureInput;
-use crate::session::{self, GridSize, News, Session};
+use crate::session::{self, GridSize, NAMELESS, News, Session};
 use crate::settings::{Page, SettingsWindow};
 use crate::signals::{self, Signal, State};
 use crate::stage::{Kit, Later, Stage};
@@ -49,7 +49,7 @@ use crate::tour::Stop;
 use crate::tourview::TourView;
 use crate::ui::{self, rect};
 use crate::updates::{self, Update};
-use crate::vault::Vault;
+use crate::vault::{self, Vault};
 use crate::view::{TerminalView, color_reply, set_pasteboard};
 
 /// How often the status bar updates.
@@ -62,6 +62,8 @@ const LOOK: f64 = 600.0;
 const MANY: usize = 30;
 /// Closed tabs that can be opened again.
 const CLOSED: usize = 20;
+/// For so long after the start, it may be the login that brings Crust to the front.
+const LOGIN: Duration = Duration::from_secs(60);
 
 /// What it takes to bring a tab back.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -84,6 +86,13 @@ impl Place {
     }
 }
 
+/// A network the user takes for the one at home. Only good in there.
+struct Claim {
+    router: String,
+    /// By the button, and not just by typing an address or the token there.
+    is_said: bool,
+}
+
 pub struct App {
     mtm: MainThreadMarker,
     window: Retained<NSWindow>,
@@ -103,12 +112,21 @@ pub struct App {
     tour: Retained<TourView>,
     /// The token for Home Assistant.
     vault: Vault,
+    /// Changes it, one after the other. With a locked keychain that takes until the user has typed
+    /// the password.
+    keeper: DispatchRetained<DispatchQueue>,
+    /// The token that is on its way into the keychain, with its number. An empty one goes out.
+    home_token: RefCell<Option<(u64, String)>>,
     /// How the connection to it is, and how many times that was tried.
     home_state: RefCell<home::State>,
     home_marks: RefCell<[home::Mark; 2]>,
-    /// The router of the network that is the one at home, says the user.
-    home_claimed: RefCell<Option<String>>,
+    /// The network that is the one at home, says the user.
+    home_claimed: RefCell<Option<Claim>>,
     home_checks: Cell<u64>,
+    /// What the check is about that is running: the addresses, and the network it began in.
+    home_check: RefCell<Option<(Home, bool, Option<String>)>>,
+    /// What to say as long as something was typed that is no address.
+    home_typo: RefCell<Option<(home::State, [home::Mark; 2])>>,
     menu_items: OnceCell<MenuItems>,
     title_height: f64,
 
@@ -129,8 +147,8 @@ pub struct App {
     typing: Cell<bool>,
     /// On while the user types a password here.
     secure_input: SecureInput,
-    /// Started by the system at login, and not used since.
-    in_background: Cell<bool>,
+    /// When the system has started it at login, as long as nobody has used it since.
+    in_background: Cell<Option<Instant>>,
     /// A second look at the running commands is on its way.
     look_again: Cell<bool>,
 
@@ -216,6 +234,60 @@ pub fn on_main(f: impl FnOnce(&'static App) + Send + 'static) {
     });
 }
 
+/// Does something from the run loop, and not before a question that is open has been answered.
+/// Asking on the main queue would hold up the output of all tabs until then.
+fn from_run_loop(f: impl FnOnce(&'static App) + 'static) {
+    let f = Cell::new(Some(f));
+    let block = RcBlock::new(move || {
+        if let (Some(app), Some(f)) = (try_app(), f.take()) {
+            f(app);
+        }
+    });
+    // SAFETY: It is called once by the run loop of the main thread, which is where this happens.
+    unsafe { NSRunLoop::mainRunLoop().performBlock(&block) };
+}
+
+/// Whether the login has just brought Crust to the front, which it does once at most.
+fn is_login(started: &Cell<Option<Instant>>) -> bool {
+    started.take().is_some_and(|at| at.elapsed() < LOGIN)
+}
+
+/// The selected tab after one has gone, and the one to the left of the last if that was it.
+fn selected_after(removed: usize, active: usize, left: usize) -> usize {
+    if removed < active {
+        active - 1
+    } else {
+        active.min(left.saturating_sub(1))
+    }
+}
+
+/// What ends with Crust, or `None` if nobody would miss anything: a question and what it is about.
+/// `verb` is what the user wants to do, `house` whether Home Assistant is carrying something out.
+fn what_ends(verb: &str, busy: &[String], house: bool) -> Option<(String, String)> {
+    let halfway = "Home Assistant has not answered yet. It stops halfway if Crust ends now.";
+    let (mut names, nameless): (Vec<_>, Vec<_>) =
+        busy.iter().cloned().partition(|name| name != NAMELESS);
+    match (nameless.len(), names.is_empty()) {
+        (0, _) => {}
+        (1, true) => names.push(NAMELESS.into()),
+        (n, true) => names.push(format!("{n} programs")),
+        (n, false) => names.push(format!("{n} more")),
+    }
+    let programs = format!("Still running: {}", names.join(", "));
+    match (busy.is_empty(), house) {
+        (true, false) => None,
+        (true, true) => Some((
+            format!("{verb} before Home Assistant is done?"),
+            halfway.into(),
+        )),
+        (false, false) => Some((format!("{verb} and end running programs?"), programs)),
+        (false, true) => Some((
+            format!("{verb} and end running programs?"),
+            format!("{programs}\n\n{halfway}"),
+        )),
+    }
+}
+
 extern "C" fn hotkey_pressed() {
     app().toggle();
 }
@@ -283,10 +355,14 @@ impl App {
                 "{} Home Assistant",
                 NSProcessInfo::processInfo().processName()
             )),
+            keeper: DispatchQueue::new("keychain", DispatchQueueAttr::SERIAL),
+            home_token: RefCell::default(),
             home_state: RefCell::default(),
             home_marks: RefCell::default(),
             home_claimed: RefCell::default(),
             home_checks: Cell::new(0),
+            home_check: RefCell::default(),
+            home_typo: RefCell::default(),
             menu_items: OnceCell::new(),
             view,
             window,
@@ -308,7 +384,7 @@ impl App {
             limits_answer: Cell::default(),
             typing: Cell::new(false),
             secure_input: SecureInput::default(),
-            in_background: Cell::new(false),
+            in_background: Cell::new(None),
             look_again: Cell::new(false),
             prefs,
             settings: RefCell::new(settings),
@@ -361,7 +437,7 @@ impl App {
         app.pause_hotkey(false);
         // After a login the window only appears once somebody asks for it, if there is a way to.
         let hidden = app.hotkey.borrow().is_some() && login::is_reason_for_start();
-        app.in_background.set(hidden);
+        app.in_background.set(hidden.then(Instant::now));
         if !hidden {
             app.show();
         }
@@ -382,6 +458,7 @@ impl App {
             if login::sync(wanted, &app.prefs) != wanted {
                 app.change(|s| s.start_at_login = !wanted);
             }
+            std::thread::spawn(install::tidy_up);
             app.look_for_update();
             let look = RcBlock::new(|_: NonNull<NSTimer>| self::app().look_for_update());
             let timer =
@@ -637,7 +714,7 @@ impl App {
     fn show_alone(&self, show: impl FnOnce(&NSApplication)) {
         let ns_app = self.ns_app();
         if !ns_app.isActive() {
-            self.in_background.set(false);
+            self.in_background.set(None);
             self.without_terminal.set(true);
             ns_app.unhideWithoutActivation();
         }
@@ -646,16 +723,22 @@ impl App {
         ns_app.activateIgnoringOtherApps(true);
     }
 
-    /// Without a menu bar there is nothing left to do here once the last window is closed.
-    pub fn window_closes(&self) {
-        let ns_app = self.ns_app();
+    /// How many windows the user has open besides the terminal, like the settings.
+    fn other_windows(&self) -> usize {
         let open = |w: &Retained<NSWindow>| {
             w.isVisible() && w.styleMask().contains(NSWindowStyleMask::Closable)
         };
+        let windows = self.ns_app().windows();
+        let others = windows.iter().filter(|w| *w != self.window);
+        others.filter(open).count()
+    }
+
+    /// Without a menu bar there is nothing left to do here once the last window is closed.
+    pub fn window_closes(&self) {
         // The one that is about to close still counts.
-        let last = ns_app.windows().iter().filter(open).count() <= 1;
+        let last = self.other_windows() <= 1;
         if last && !self.settings.borrow().dock_icon && !self.is_shown() {
-            ns_app.hide(None);
+            self.ns_app().hide(None);
         }
     }
 
@@ -678,9 +761,17 @@ impl App {
 
     pub fn set_start_at_login(&self, on: bool) {
         let result = login::set(on, &self.prefs);
-        self.change(|s| s.start_at_login = on && result.is_ok());
+        self.change(|s| s.start_at_login = login::applies(on && result.is_ok()));
         if let Err(e) = result {
             ui::inform(self.mtm, "Crust could not change the login items.", &e);
+        }
+    }
+
+    /// The user may have just been in the System Settings.
+    pub fn check_login(&self) {
+        let wanted = self.settings.borrow().start_at_login;
+        if login::applies(wanted) != wanted {
+            self.change(|s| s.start_at_login = !wanted);
         }
     }
 
@@ -796,6 +887,11 @@ impl App {
     }
 
     pub fn show_news(&self) {
+        // Closing the window calls off what it is loading.
+        let loading = self.news_window.borrow().clone();
+        if let Some(window) = loading.filter(|w| w.is_loading()) {
+            return self.show_alone(|_| window.show());
+        }
         let Some(update) = self.update.borrow().clone() else {
             return;
         };
@@ -822,9 +918,11 @@ impl App {
         }
         std::thread::spawn(move || {
             let ready = install::load(&place, &version);
-            on_main(move |app| {
-                app.is_updating.set(false);
-                app.update_loaded(&place, ready);
+            on_main(move |_| {
+                from_run_loop(move |app| {
+                    app.is_updating.set(false);
+                    app.update_loaded(&place, ready);
+                });
             });
         });
     }
@@ -834,8 +932,12 @@ impl App {
         let Some(window) = window.filter(|w| w.is_loading()) else {
             return;
         };
-        if ready.is_ok() && !self.may_end_all("Restart") {
+        if ready.is_ok() && !self.may_end_all("Restart", home::is_busy()) {
             return window.offer_to_install();
+        }
+        // It may have been called off while the question was open.
+        if !window.is_loading() {
+            return;
         }
         if let Err(failure) = ready.and_then(Ready::install) {
             return window.failed(failure);
@@ -855,8 +957,8 @@ impl App {
             self.pause_hotkey(false);
             ui::inform(
                 self.mtm,
-                &format!("{} is already taken.", key.label),
-                "Another app uses this shortcut. Please choose a different one.",
+                &format!("macOS does not take {} as a hotkey.", key.label),
+                "Please choose a different one.",
             );
             return;
         }
@@ -892,6 +994,19 @@ impl App {
         self.window.isVisible() && !self.ns_app().isHidden() && !self.window.isMiniaturized()
     }
 
+    fn is_full_screen(&self) -> bool {
+        let style = self.window.styleMask();
+        style.contains(NSWindowStyleMask::FullScreen)
+    }
+
+    /// Gives the window the keyboard, which another one of Crust may have.
+    fn come_forward(&self) {
+        if !self.is_shown() {
+            self.show();
+        }
+        self.window.makeKeyWindow();
+    }
+
     /// Hides the window if it is in front, otherwise brings it there.
     fn toggle(&self) {
         let leaving = self.toggle.get().is_some_and(|t| !t.showing);
@@ -901,11 +1016,7 @@ impl App {
             && !leaving;
         if !in_front {
             self.show();
-        } else if self
-            .window
-            .styleMask()
-            .contains(NSWindowStyleMask::FullScreen)
-        {
+        } else if self.is_full_screen() {
             // A full screen window has its own space, macOS does the transition there.
             self.ns_app().hide(None);
         } else {
@@ -915,7 +1026,7 @@ impl App {
 
     pub fn show(&self) {
         let first = self.tabs.borrow().is_empty();
-        self.in_background.set(false);
+        self.in_background.set(None);
         if first {
             self.open_first_tabs();
         }
@@ -1088,9 +1199,7 @@ impl App {
         if let Some((tab, server)) = tab.zip(server) {
             tab.connection.borrow_mut().open(server);
         }
-        if !self.is_shown() {
-            self.show();
-        }
+        self.come_forward();
     }
 
     /// Opens a tab like one that was there before. The way to its server is only put at the prompt,
@@ -1117,10 +1226,17 @@ impl App {
         let Some(session) = self.active() else {
             return;
         };
-        if session.takes_commands() {
-            session.suggest(command);
-        } else {
+        if !session.takes_commands() {
             self.suggest_in_new_tab(&session, command);
+        } else if session.is_full_elsewhere() {
+            set_pasteboard(&command);
+            ui::inform(
+                self.mtm,
+                "A program fills the screen there.",
+                "The command is on the clipboard.",
+            );
+        } else {
+            session.suggest(command);
         }
     }
 
@@ -1161,9 +1277,7 @@ impl App {
         if self.tabs.borrow().len() > before {
             self.move_tab(before, position.min(before));
         }
-        if !self.is_shown() {
-            self.show();
-        }
+        self.come_forward();
     }
 
     /// Puts a tab at another position. The selected one stays selected.
@@ -1198,6 +1312,17 @@ impl App {
         } else {
             self.window.makeFirstResponder(Some(&self.view));
         }
+    }
+
+    /// Whether nothing in the window has the keyboard, as after a field has gone.
+    pub fn is_keyboard_free(&self) -> bool {
+        let first = self.window.firstResponder();
+        first.is_none_or(|first| first.isEqual(Some(&self.window)))
+    }
+
+    /// Whether the user is typing a name for a tab.
+    pub fn is_naming_tab(&self) -> bool {
+        self.tab_bar.is_editing()
     }
 
     /// Opens the tabs of last time, or a single new one.
@@ -1280,7 +1405,10 @@ impl App {
                 self.active()
             }
             Err(e) => {
-                ui::inform(self.mtm, "The shell could not be started.", &e.to_string());
+                let reason = e.to_string();
+                from_run_loop(move |app| {
+                    ui::inform(app.mtm, "The shell could not be started.", &reason);
+                });
                 None
             }
         }
@@ -1292,15 +1420,24 @@ impl App {
         if self.tour.is_open() {
             self.tour.end();
         }
-        self.home_line.leave();
-        self.turn_to(i);
+        if i < self.tabs.borrow().len() {
+            self.leave_tab();
+            self.turn_to(i, self.active());
+        }
     }
 
-    fn turn_to(&self, i: usize) {
-        if i >= self.tabs.borrow().len() {
-            return;
+    /// Before another tab is the selected one. What an input method has not finished yet still
+    /// belongs to this one, and ends as soon as the keyboard goes back to the terminal.
+    fn leave_tab(&self) {
+        self.ask_line.leave();
+        self.home_line.leave();
+        if !self.pods.has_focus() {
+            self.focus_terminal();
         }
-        let before = self.active();
+    }
+
+    /// `before` is the tab that was selected, unless it is gone.
+    fn turn_to(&self, i: usize, before: Option<Rc<Session>>) {
         self.active.set(i);
         let now = self.active();
         let is_same = before.as_ref().map(|s| s.id) == now.as_ref().map(|s| s.id);
@@ -1308,11 +1445,14 @@ impl App {
             // Another tab can be about another cluster, and has printed something else.
             self.pods.close();
             self.search_line.close();
-            if let Some(s) = before {
-                s.focus_changed(false);
-            }
-            if let Some(s) = now {
-                s.focus_changed(true);
+            // Otherwise they hear about it when the window gets the keyboard.
+            if self.window.isKeyWindow() {
+                if let Some(s) = before {
+                    s.focus_changed(false);
+                }
+                if let Some(s) = now {
+                    s.focus_changed(true);
+                }
             }
         }
         if self.ns_app().isActive() && self.is_shown() {
@@ -1343,9 +1483,12 @@ impl App {
             return;
         };
         let ask = self.settings.borrow().confirm_close;
-        let busy = session.running().filter(|_| ask);
+        let busy = session.busy().filter(|_| ask);
         if busy.is_none_or(|name| {
-            let question = format!("Close the tab with “{name}”?");
+            let question = match &*name {
+                NAMELESS => "Close the tab with a running program?".into(),
+                name => format!("Close the tab with “{name}”?"),
+            };
             ui::confirm(
                 self.mtm,
                 &question,
@@ -1361,12 +1504,51 @@ impl App {
         let Some(i) = self.tabs.borrow().iter().position(|s| s.id == id) else {
             return;
         };
-        self.home_line.leave();
-        if i == self.active.get() {
-            self.pods.close();
-            self.search_line.close();
+        if i != self.active.get() {
+            // Whoever types something meanwhile goes on with that.
+            self.end_tab(i);
+            return self.update_labels();
         }
+        self.leave_tab();
+        self.pods.close();
+        self.search_line.close();
+        self.end_tab(i);
+        if self.tabs.borrow().is_empty() {
+            // Whoever closes everything wants to begin anew.
+            self.tour.end();
+            self.save_tabs();
+            if self.is_full_screen() {
+                // See `toggle`. Without the window, its space would stay there empty.
+                self.ns_app().hide(None);
+            } else {
+                self.window.orderOut(None);
+            }
+            return;
+        }
+        self.turn_to(self.active.get(), None);
+    }
+
+    /// Ends all tabs, because the window closes.
+    fn end_all(&self) {
+        self.tour.end();
+        self.leave_tab();
+        self.pods.close();
+        self.search_line.close();
+        // In the loop itself, the list would stay borrowed.
+        let count = self.tabs.borrow().len();
+        for i in (0..count).rev() {
+            self.end_tab(i);
+        }
+        self.ask_line.update();
+        self.home_line.update();
+        self.save_tabs();
+    }
+
+    /// Takes a tab out of the list and ends what belongs to it.
+    fn end_tab(&self, i: usize) {
         let removed = self.tabs.borrow_mut().remove(i);
+        let (id, left) = (removed.id, self.tabs.borrow().len());
+        self.active.set(selected_after(i, self.active.get(), left));
         self.ask_line.forget(id);
         self.home_line.forget(id);
         {
@@ -1380,40 +1562,14 @@ impl App {
             notices::withdraw(id);
             self.show_marks();
         }
-        drop(removed);
-        let left = self.tabs.borrow().len();
-        if left == 0 {
-            // Whoever closes everything wants to begin anew.
-            self.tour.end();
-            self.save_tabs();
-            self.window.orderOut(None);
-            return;
-        }
-        let active = self.active.get();
-        let next = if i < active {
-            active - 1
-        } else {
-            active.min(left - 1)
-        };
-        self.active.set(next);
-        self.turn_to(next);
     }
 
-    /// Asks before ending running programs. `verb` names the button.
-    fn may_end_all(&self, verb: &str) -> bool {
-        let busy: Vec<String> = self
-            .tabs
-            .borrow()
-            .iter()
-            .filter_map(|s| s.running())
-            .collect();
-        busy.is_empty()
-            || ui::confirm(
-                self.mtm,
-                &format!("{verb} and end running programs?"),
-                &format!("Still running: {}", busy.join(", ")),
-                verb,
-            )
+    /// Asks before ending running programs. `verb` names the button, and `house` says whether
+    /// Home Assistant would stop halfway as well.
+    fn may_end_all(&self, verb: &str, house: bool) -> bool {
+        let busy: Vec<String> = self.tabs.borrow().iter().filter_map(|s| s.busy()).collect();
+        what_ends(verb, &busy, house)
+            .is_none_or(|(question, detail)| ui::confirm(self.mtm, &question, &detail, verb))
     }
 
     pub fn resize_sessions(&self, size: GridSize) {
@@ -1521,6 +1677,7 @@ impl App {
                 session.activity.borrow_mut().report(status)
             }
             Signal::Message { title, text } => {
+                session.take_message();
                 // This is how Codex says that it is done.
                 let assistant = self.settings.borrow().assistant;
                 if assistant.is_some_and(|a| session.running().as_deref() == Some(a.program())) {
@@ -1590,11 +1747,13 @@ impl App {
         if on {
             notices::ask(|granted| {
                 if !granted {
-                    ui::inform(
-                        app().mtm,
-                        "macOS does not allow Crust to show messages.",
-                        "You can change that in System Settings under Notifications.",
-                    );
+                    from_run_loop(|app| {
+                        ui::inform(
+                            app.mtm,
+                            "macOS does not allow Crust to show messages.",
+                            "You can change that in System Settings under Notifications.",
+                        );
+                    });
                 }
             });
         }
@@ -1605,12 +1764,8 @@ impl App {
             return;
         };
         match event {
-            Event::Title(title) => {
-                session.title.replace(Some(title));
-                self.update_labels();
-            }
-            Event::ResetTitle => {
-                session.title.replace(None);
+            Event::Title(_) | Event::ResetTitle => {
+                session.take_title();
                 self.update_labels();
             }
             Event::PtyWrite(text) => session.write(text.into_bytes()),
@@ -1622,6 +1777,7 @@ impl App {
             }
             Event::ClipboardStore(_, text) => set_pasteboard(&text),
             Event::Bell => {
+                session.take_bell();
                 NSBeep();
                 // Whoever has something better to say than that says it, too.
                 if !session.activity.borrow().unseen {
@@ -1722,19 +1878,30 @@ impl App {
         if !visible || !self.settings.borrow().status_bar {
             return;
         }
-        let directory = session.directory();
-        let in_use = self.window.isKeyWindow();
-        let Some(pid) = self.git.borrow_mut().ask(directory.clone(), in_use) else {
-            return;
-        };
-        std::thread::spawn(move || {
-            let summary = directory.as_ref().and_then(|d| git::summarize(d, &pid));
-            on_main(move |app| {
-                app.git.borrow_mut().answered();
-                // By now it may be another tab or directory, which gets its own answer.
-                if app.active().and_then(|s| s.directory()) == directory {
-                    app.status_bar.set_git(summary);
+        // On a server or in a pod, the branch of this Mac would be the wrong one.
+        let is_far = session.is_elsewhere() || session.far().is_some();
+        let directory = session.directory().filter(|_| !is_far);
+        let last = self.git.borrow_mut().last(directory.as_deref());
+        if let Some(summary) = last {
+            self.status_bar.set_git(summary);
+        } else {
+            let soon = dispatch2::DispatchTime::NOW.time(git::MOMENT.as_nanos() as i64);
+            let _ = DispatchQueue::main().after(soon, || {
+                if let Some(app) = try_app() {
+                    app.watch_git();
                 }
+            });
+        }
+        let Some(directory) = directory else { return };
+        let in_use = self.window.isKeyWindow();
+        if !self.git.borrow_mut().ask(&directory, in_use) {
+            return;
+        }
+        std::thread::spawn(move || {
+            let summary = git::summarize(&directory, git::PATIENCE);
+            on_main(move |app| {
+                app.git.borrow_mut().answered(&directory, summary);
+                // By now it may be another tab or directory, so this finds out what to show.
                 app.watch_git();
             });
         });
@@ -1807,15 +1974,14 @@ impl App {
         Some(text)
     }
 
-    /// The assistant has answered a question from the line, which has cost something. In another
+    /// The assistant is done with a question from the line, which has cost something. In another
     /// tab, or out of sight, the user has to hear about it.
-    pub fn answered(&self, id: u64) {
+    pub fn answered(&self, id: u64, news: String) {
         self.limits.borrow_mut().touch();
-        let assistant = self.settings.borrow().assistant.unwrap_or_default();
         if let Some(session) = self.session(id) {
             let call = Call {
                 title: shown(&session.label()),
-                text: format!("{} has answered", assistant.name()),
+                text: news,
             };
             self.call_user(&session, call);
         }
@@ -1888,8 +2054,8 @@ impl App {
         }
         self.limits.borrow_mut().answered();
         let before = self.limits_answer.get();
-        let still_known = matches!(before, limits::Answer::Known(_));
-        if answer == before || answer == limits::Answer::Failed && still_known {
+        let answer = before.followed_by(answer, NSDate::now().timeIntervalSince1970());
+        if answer == before {
             return;
         }
         self.limits_answer.set(answer);
@@ -1913,6 +2079,7 @@ impl App {
     fn set_home_state(&self, state: home::State, marks: [home::Mark; 2]) {
         // What is still on its way was about something else.
         self.home_checks.set(self.home_checks.get() + 1);
+        self.home_check.take();
         self.show_home_state(state, marks);
     }
 
@@ -1937,55 +2104,118 @@ impl App {
                 true => home::Mark::NoAddress,
                 false => home::Mark::None,
             });
-            return self.set_home_state(home::State::NoAddress(text.trim().into()), marks);
+            let state = home::State::NoAddress(text.trim().into());
+            self.home_typo.replace(Some((state, marks)));
+            return self.check_home();
         }
         let [inside, outside] = addresses.map(|(_, a)| a.map(|a| a.base()).unwrap_or_default());
         let (new_inside, new_outside) = {
             let s = self.settings.borrow();
             (s.home_server != inside, s.home_outside != outside)
         };
-        let was_wrong = matches!(self.home_state(), home::State::NoAddress(_));
+        let was_at_home = self.is_at_home();
+        let was_wrong = self.home_typo.take().is_some();
         if new_inside || new_outside || was_wrong {
             self.forget_home_state();
             self.change(|s| {
-                if new_inside {
+                // With a single address it did not matter which network it was, and older versions
+                // have remembered some it only works in through a VPN.
+                if new_inside || new_outside && s.home_outside.is_empty() {
                     s.home_networks.clear();
                 }
                 (s.home_server, s.home_outside) = (inside, outside);
             });
-            self.try_new_home();
+            // Whoever only adds the address for elsewhere may well be there.
+            if new_outside && !new_inside && !was_at_home {
+                self.check_home();
+            } else {
+                self.try_new_home();
+            }
         }
     }
 
     /// Nothing removes it.
     pub fn set_home_token(&self, token: &str) {
+        let (_, marks) = self.home_typo.borrow().clone().unwrap_or_default();
         let has_token = !token.is_empty();
-        if has_token && !self.vault.save(token) {
-            return self.set_home_state(home::State::NoToken, Default::default());
+        if has_token && !vault::is_token(token) {
+            return self.set_home_state(home::State::NoToken, marks);
         }
-        if !has_token {
-            self.vault.remove();
+        // Leaving the field and the window tells about the same one again.
+        let is_same = |(_, before): &(u64, String)| before == token;
+        if self.home_token.borrow().as_ref().is_some_and(is_same) {
+            return;
         }
-        self.forget_home_state();
-        self.change(|s| s.home_token = has_token);
-        self.try_new_home();
+        self.set_home_state(home::State::Trying, marks);
+        let (number, token) = (self.home_checks.get(), token.to_string());
+        self.home_token.replace(Some((number, token.clone())));
+        let vault = self.vault.clone();
+        self.keeper.exec_async(move || {
+            let is_done = match has_token {
+                true => vault.save(&token),
+                false => vault.remove(),
+            };
+            on_main(move |app| app.home_token_kept(number, is_done));
+        });
     }
 
+    /// Only now the settings may say that there is a token, or that there is none any more.
+    fn home_token_kept(&self, number: u64, is_done: bool) {
+        let is_it = |token: &mut (u64, String)| token.0 == number;
+        let Some((_, token)) = self.home_token.borrow_mut().take_if(is_it) else {
+            return;
+        };
+        self.forget_home_state();
+        if is_done {
+            self.change(|s| s.home_token = !token.is_empty());
+            self.try_new_home();
+        } else {
+            let state = home::State::Bad(home::Failure::Keychain);
+            self.set_home_state(state, self.home_marks());
+        }
+        if let Some(window) = self.settings_window.get() {
+            window.home_token_kept(&token);
+        }
+    }
+
+    /// Whether a token is on its way into the keychain, or out of it.
+    pub fn is_keeping_home_token(&self) -> bool {
+        self.home_token.borrow().is_some()
+    }
+
+    /// Back to what there is to say without asking anybody.
     fn forget_home_state(&self) {
-        self.home_state.take();
-        self.home_marks.take();
+        let (state, marks) = self.home_typo.borrow().clone().unwrap_or_default();
+        self.home_state.replace(state);
+        self.home_marks.replace(marks);
+        self.home_check.take();
     }
 
     /// Whether this is the network in which the address for home is good.
     pub fn is_at_home(&self) -> bool {
-        let router = network::router();
-        self.settings.borrow().is_at_home(router.as_deref())
+        self.is_home(network::router().as_deref())
+    }
+
+    /// The same for the network with this router.
+    fn is_home(&self, router: Option<&str>) -> bool {
+        let claimed = self.home_claimed.borrow();
+        let is_claimed = claimed.as_ref().is_some_and(|c| Some(&*c.router) == router);
+        is_claimed || self.settings.borrow().is_at_home(router)
     }
 
     /// The user says so. That counts until the address for home has worked, because then Crust
     /// knows the network, or until Crust ends.
     pub fn claim_home(&self) {
-        self.home_claimed.replace(network::router());
+        self.claim(true);
+    }
+
+    fn claim(&self, is_said: bool) {
+        let router = network::router();
+        // What was said stays, also if something is typed later.
+        let before = self.home_claimed.take();
+        let before = before.filter(|c| c.is_said && Some(&c.router) == router.as_ref());
+        let claim = before.or(router.map(|router| Claim { router, is_said }));
+        self.home_claimed.replace(claim);
         self.check_home();
     }
 
@@ -1994,27 +2224,40 @@ impl App {
     fn try_new_home(&self) {
         let is_new = self.settings.borrow().home_networks.is_empty();
         if is_new {
-            self.claim_home();
+            self.claim(false);
         } else {
             self.check_home();
         }
     }
 
     /// Tries whether Home Assistant can be reached and takes the token, for the settings. A network
-    /// in which the address for home works is remembered.
+    /// in which the address for home works is remembered, if it can be the one at home.
     pub fn check_home(&self) {
+        let typo = self.home_typo.borrow().clone();
+        if let Some((state, marks)) = typo {
+            return self.set_home_state(state, marks);
+        }
+        // That ends with a check.
+        if self.is_keeping_home_token() {
+            return self.set_home_state(home::State::Trying, Default::default());
+        }
         let router = network::router();
-        let is_claimed = router.is_some() && router == *self.home_claimed.borrow();
-        let is_at_home = is_claimed || self.settings.borrow().is_at_home(router.as_deref());
+        let is_at_home = self.is_home(router.as_deref());
         let Some(home) = self.settings.borrow().home() else {
             return self.set_home_state(home::State::Empty, Default::default());
         };
+        // One at a time is enough. Each of them asks the keychain, and a locked one the user.
+        let about = Some((home.clone(), is_at_home, router.clone()));
+        if *self.home_check.borrow() == about {
+            return;
+        }
         // What has worked before may stay until it is known to be different.
         let state = match self.home_state() {
             good @ home::State::Good(_) => good,
             _ => home::State::Trying,
         };
         self.set_home_state(state, self.new_marks(home.marks(is_at_home, &[], false)));
+        self.home_check.replace(about);
         let (number, vault) = (self.home_checks.get(), self.vault.clone());
         std::thread::spawn(move || {
             let tell = |tried: &[home::Tried], is_done: bool| {
@@ -2040,7 +2283,15 @@ impl App {
                 Some(token) => home::check(&home.clone().ways(is_at_home), &token, tell),
                 None => tell(&[], true),
             }
+            on_main(move |app| app.home_checked(number));
         });
+    }
+
+    /// It has told all there is, and the next one may begin.
+    fn home_checked(&self, number: u64) {
+        if self.home_checks.get() == number {
+            self.home_check.take();
+        }
     }
 
     /// The same for the marks: they only change once something else is known.
@@ -2053,7 +2304,39 @@ impl App {
         marks
     }
 
+    /// The address for home has worked in this network. Through a VPN for single networks it does
+    /// that anywhere, and back there without the VPN it may belong to somebody else. So that alone is
+    /// not enough, unless the user has said that this is home.
     fn remember_home(&self, router: String) {
+        let is_known = self.settings.borrow().is_at_home(Some(&router));
+        let is_said = |c: &Claim| c.is_said && c.router == router;
+        if is_known || self.home_claimed.borrow().as_ref().is_some_and(is_said) {
+            return self.keep_home(router);
+        }
+        let Some(address) = Address::parse(&self.settings.borrow().home_server) else {
+            return;
+        };
+        let number = self.home_checks.get();
+        std::thread::spawn(move || {
+            let (name, port) = address.target();
+            let is_direct = network::is_direct(name, port);
+            // This Mac may be in another one by now.
+            let is_home = is_direct && network::router().as_ref() == Some(&router);
+            on_main(move |app| {
+                if app.home_checks.get() != number {
+                    return;
+                }
+                if is_home {
+                    app.keep_home(router);
+                } else if app.home_claimed.take().is_some() {
+                    // From now on it is a strange one, and the settings offer to say otherwise.
+                    app.check_home();
+                }
+            });
+        });
+    }
+
+    fn keep_home(&self, router: String) {
         self.home_claimed.take();
         if !self.settings.borrow().is_at_home(Some(&router)) {
             self.change(|s| s.home_networks.push(router));
@@ -2157,7 +2440,9 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
-            if try_app().is_none_or(|a| a.is_restarting.get() || a.may_end_all("Quit")) {
+            let may_quit =
+                |a: &App| a.is_restarting.get() || a.may_end_all("Quit", home::is_busy());
+            if try_app().is_none_or(may_quit) {
                 // The size of the window is about to be saved.
                 if let Some(app) = try_app() {
                     app.tour.end();
@@ -2196,13 +2481,14 @@ define_class!(
         fn did_become_active(&self, _: &NSNotification) {
             if let Some(app) = try_app()
                 && !app.without_terminal.take()
-                && !app.window.isVisible()
+                && (!app.window.isVisible() || app.tabs.borrow().is_empty())
                 && app.toggle.get().is_none()
             {
-                if app.in_background.get() {
+                if is_login(&app.in_background) {
                     // Not a person but the login has brought it to the front.
                     app.ns_app().hide(None);
-                } else {
+                } else if app.window.isVisible() || app.other_windows() == 0 {
+                    // Either it has no tab, or there is nothing else to come back to.
                     app.show();
                 }
             }
@@ -2224,11 +2510,10 @@ define_class!(
     unsafe impl NSWindowDelegate for Delegate {
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, _: &NSWindow) -> bool {
-            let close = app().may_end_all("Close");
+            // What Home Assistant has begun goes on, because Crust does.
+            let close = app().may_end_all("Close", false);
             if close {
-                app().tour.end();
-                app().tabs.borrow_mut().clear();
-                app().save_tabs();
+                app().end_all();
             }
             close
         }
@@ -2257,6 +2542,7 @@ define_class!(
         fn window_did_exit_full_screen(&self, _: &NSNotification) {
             app().tab_bar.setNeedsDisplay(true);
             effects::set_blur(&app().window, app().settings().blur);
+            app().tour.left_full_screen();
         }
     }
 
@@ -2272,7 +2558,9 @@ define_class!(
             let app = app();
             match app.ns_app().keyWindow() {
                 Some(w) if *w != *app.window => w.performClose(None),
-                _ => app.close_tab_at(app.active.get()),
+                _ if app.is_shown() => app.close_tab_at(app.active.get()),
+                // Nobody sees what would be closed.
+                _ => {}
             }
         }
 
@@ -2283,6 +2571,7 @@ define_class!(
 
         #[unsafe(method(renameTab:))]
         fn rename_tab(&self, _: Option<&AnyObject>) {
+            app().come_forward();
             app().tab_bar.edit(app().active.get());
         }
 
@@ -2298,6 +2587,7 @@ define_class!(
 
         #[unsafe(method(selectTab:))]
         fn select_tab(&self, item: &NSMenuItem) {
+            app().come_forward();
             app().select_tab(item.tag() as usize);
         }
 
@@ -2413,9 +2703,7 @@ define_class!(
         #[unsafe(method(clearBuffer:))]
         fn clear_buffer(&self, _: Option<&AnyObject>) {
             if let Some(session) = app().active() {
-                session.clear_scrollback();
-                // The shell redraws its prompt at the top.
-                session.write(&b"\x0c"[..]);
+                session.clear_buffer();
                 app().view.request_frame();
             }
         }
@@ -2613,5 +2901,53 @@ fn build_menu(mtm: MainThreadMarker) -> MenuItems {
         clear,
         home,
         hide,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_login_brings_it_to_the_front_only_once() {
+        let started = Cell::new(Some(Instant::now()));
+        assert!(is_login(&started));
+        assert!(!is_login(&started), "this is the user");
+        started.set(Instant::now().checked_sub(LOGIN));
+        assert!(!is_login(&started), "it has not done so in time");
+    }
+
+    #[test]
+    fn closing_a_tab_keeps_the_selected_one() {
+        assert_eq!(selected_after(0, 2, 3), 1);
+        assert_eq!(selected_after(2, 0, 3), 0);
+        assert_eq!(selected_after(1, 1, 3), 1, "the next one takes its place");
+        assert_eq!(selected_after(3, 3, 3), 2, "there is none after it");
+        assert_eq!(selected_after(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn says_what_would_end() {
+        let ends = |names: &[&str], house| {
+            let busy: Vec<_> = names.iter().map(|n| n.to_string()).collect();
+            what_ends("Quit", &busy, house)
+        };
+        assert_eq!(ends(&[], false), None);
+        let programs = |names: &[&str]| {
+            let (question, detail) = ends(names, false).unwrap();
+            assert_eq!(question, "Quit and end running programs?");
+            detail
+        };
+        let (one, two) = (["vim", "top"], ["vim", NAMELESS, NAMELESS]);
+        assert_eq!(programs(&one), "Still running: vim, top");
+        assert_eq!(programs(&two), "Still running: vim, 2 more");
+        assert_eq!(programs(&two[1..]), "Still running: 2 programs");
+        assert_eq!(programs(&two[2..]), "Still running: a program");
+        let (question, detail) = ends(&[], true).unwrap();
+        assert_eq!(question, "Quit before Home Assistant is done?");
+        assert!(detail.contains("halfway"));
+        let (question, detail) = ends(&one, true).unwrap();
+        assert_eq!(question, "Quit and end running programs?");
+        assert!(detail.contains("vim, top") && detail.contains("halfway"));
     }
 }

@@ -68,7 +68,7 @@ impl Link {
 /// not in the grid.
 pub fn pod<T>(term: &mut Term<T>, at: Point, mut more: impl FnMut(&mut Term<T>)) -> Option<Link> {
     let line = |term: &Term<T>, at: Point| {
-        let (start, end) = (term.line_search_left(at), term.line_search_right(at));
+        let (start, end) = whole_line(term, at.line);
         (read(term, start, end), start.line)
     };
     let ((text, points), top) = line(term, at);
@@ -91,6 +91,55 @@ pub fn pod<T>(term: &mut Term<T>, at: Point, mut more: impl FnMut(&mut Term<T>))
         end: points[range.end - 1],
         text: text[range].to_vec(),
     })
+}
+
+/// Whether the line in this row goes on in the next one. If the output before the prompt does not
+/// end with a new line, zsh marks that and fills the row with blanks to get to the next one. That
+/// looks the same, but the prompt is no part of the output.
+pub fn goes_on<T>(term: &Term<T>, row: Line) -> bool {
+    let (cells, last) = (&term.grid()[row], term.last_column());
+    if !cells[last].flags.contains(Flags::WRAPLINE) {
+        return false;
+    }
+    let is_blank = |column: &usize| {
+        let cell = &cells[Column(*column)];
+        cell.c == ' ' && !cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+    };
+    let blanks = (0..=last.0).rev().take_while(is_blank).count();
+    let is_mark = (last.0 + 1).checked_sub(blanks + 1).is_some_and(|i| {
+        let cell = &cells[Column(i)];
+        "%#".contains(cell.c) && cell.flags.contains(Flags::INVERSE)
+    });
+    // Without the mark, a few of them can just as well be between two words.
+    blanks < 4 && !is_mark
+}
+
+/// Where the line begins and ends that has a part in this row.
+pub fn whole_line<T>(term: &Term<T>, row: Line) -> (Point, Point) {
+    let (mut top, mut bottom) = (row, row);
+    while top > term.topmost_line() && goes_on(term, top - 1) {
+        top -= 1;
+    }
+    while bottom < term.bottommost_line() && goes_on(term, bottom) {
+        bottom += 1;
+    }
+    let (start, end) = (Column(0), term.last_column());
+    (Point::new(top, start), Point::new(bottom, end))
+}
+
+/// The text of some rows, line by line.
+pub fn rows<T>(term: &Term<T>, top: Line, bottom: Line) -> String {
+    let (start, last) = (Column(0), term.last_column());
+    let (mut text, mut from) = (String::new(), top);
+    for row in (top.0..bottom.0).map(Line) {
+        if term.grid()[row][last].flags.contains(Flags::WRAPLINE) && !goes_on(term, row) {
+            let line = term.bounds_to_string(Point::new(from, start), Point::new(row, last));
+            text += line.trim_end_matches(' ');
+            text.push('\n');
+            from = row + 1;
+        }
+    }
+    text + &term.bounds_to_string(Point::new(from, start), Point::new(bottom, last))
 }
 
 /// The text around a cell, copied so that the terminal does not have to wait for the disk.
@@ -127,13 +176,18 @@ impl Excerpt {
         })
     }
 
-    /// The link at the cell. File names count from the given directories.
-    pub fn link(self, directories: &[PathBuf]) -> Option<Link> {
-        let exists = |name: &str| find_file(name, directories);
+    /// The link at the cell. File names count from the given directories. Without them the text is
+    /// from another computer, where the same name is another file.
+    pub fn link(self, directories: Option<&[PathBuf]>) -> Option<Link> {
+        let exists = |name: &str| find_file(name, directories?);
         let (target, range) = match self.attached {
             Some((address, range)) => (address_target(&address)?, range),
             None => find(&self.text, self.at, &exists)?,
         };
+        // An address can lead to a file as well.
+        if directories.is_none() && matches!(target, Target::File(..)) {
+            return None;
+        }
         Some(Link {
             target,
             start: self.points[range.start],
@@ -143,7 +197,9 @@ impl Excerpt {
     }
 }
 
-fn read<T>(term: &Term<T>, start: Point, end: Point) -> (Vec<char>, Vec<Point>) {
+/// The text of some cells and where each character is. Those that are drawn on top of each other
+/// share their cell.
+pub fn read<T>(term: &Term<T>, start: Point, end: Point) -> (Vec<char>, Vec<Point>) {
     let (mut text, mut points) = (Vec::new(), Vec::new());
     for line in start.line.0..=end.line.0 {
         let row = &term.grid()[Line(line)];
@@ -152,12 +208,24 @@ fn read<T>(term: &Term<T>, start: Point, end: Point) -> (Vec<char>, Vec<Point>) 
             let cell = &row[Column(column)];
             let spacer = Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
             if point >= start && point <= end && !cell.flags.intersects(spacer) {
-                text.push(cell.c);
-                points.push(point);
+                // The system writes the two dots of an umlaut as a character of its own in the names
+                // of files. Others cannot be seen at all and belong to no name.
+                let marks = cell.zerowidth().unwrap_or_default().iter();
+                let marks = marks.filter(|c| !is_invisible(**c));
+                text.extend(std::iter::once(&cell.c).chain(marks));
+                points.resize(text.len(), point);
             }
         }
     }
     (text, points)
+}
+
+/// Places where a line may be broken, and signs for the direction of the text.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2060}' | '\u{feff}'
+    )
 }
 
 type Found = (Target, Range<usize>);
@@ -170,7 +238,7 @@ fn find(text: &[char], at: usize, exists: &dyn Fn(&str) -> Option<PathBuf>) -> O
     find_path(text, at, exists).or_else(|| {
         // The pointer may be on the line number behind the name.
         let is_position = |c: char| c.is_ascii_digit() || ":,()".contains(c);
-        let before = text[..=at].iter().rposition(|c| !is_position(*c))?;
+        let before = text.get(..=at)?.iter().rposition(|c| !is_position(*c))?;
         let found = find_path(text, before, exists)?;
         found.1.contains(&at).then_some(found)
     })
@@ -182,9 +250,7 @@ fn find_address(text: &[char], at: usize) -> Option<Range<usize>> {
     let allowed = |c: &char| {
         !c.is_whitespace() && !c.is_control() && !"<>\"'`|\\^".contains(*c) && !is_frame(*c)
     };
-    let first = text[..=at].iter().rposition(|c| !allowed(c));
-    let first = first.map_or(0, |i| i + 1);
-    let start = (first..=at).find(|&i| {
+    let begins = |i: usize| {
         let rest = &text[i..];
         let begins = |scheme: &&str| {
             rest.len() > scheme.len()
@@ -194,29 +260,40 @@ fn find_address(text: &[char], at: usize) -> Option<Range<usize>> {
                     .all(|(a, b)| a == b.to_ascii_lowercase())
         };
         (i == 0 || !text[i - 1].is_alphanumeric()) && SCHEMES.iter().any(begins)
-    })?;
+    };
+    let first = text.get(..=at)?.iter().rposition(|c| !allowed(c));
+    let mut first = first.map_or(0, |i| i + 1);
+    loop {
+        let start = (first..=at).find(|i| begins(*i))?;
 
-    // Brackets are fine as long as they were opened inside of the address.
-    let (mut open, mut end) = (Vec::new(), start);
-    for c in text[start..].iter().take_while(|c| allowed(c)) {
-        match c {
-            '(' => open.push(')'),
-            '[' => open.push(']'),
-            '{' => open.push('}'),
-            ')' | ']' | '}' if open.pop() != Some(*c) => break,
-            _ => {}
+        // Brackets are fine as long as they were opened inside of the address.
+        let (mut open, mut end) = (Vec::new(), start);
+        for c in text[start..].iter().take_while(|c| allowed(c)) {
+            match c {
+                '(' => open.push(')'),
+                '[' => open.push(']'),
+                '{' => open.push('}'),
+                ')' | ']' | '}' if open.pop() != Some(*c) => break,
+                // The next one in a list. Behind other characters it is a part of this one.
+                ',' | ';' if open.is_empty() && begins(end + 1) => break,
+                _ => {}
+            }
+            end += 1;
         }
-        end += 1;
+        while ".,;:!?*…".contains(text[end - 1]) {
+            end -= 1;
+        }
+        // There has to be a name behind the scheme.
+        let scheme = text[start..end].iter().position(|c| *c == ':')?;
+        let named = text[start + scheme..end]
+            .iter()
+            .any(|c| c.is_alphanumeric());
+        if at < end {
+            return named.then_some(start..end);
+        }
+        // There may be another one behind it, without a space.
+        first = end;
     }
-    while ".,;:!?*…".contains(text[end - 1]) {
-        end -= 1;
-    }
-    // There has to be a name behind the scheme.
-    let scheme = text[start..end].iter().position(|c| *c == ':')?;
-    let named = text[start + scheme..end]
-        .iter()
-        .any(|c| c.is_alphanumeric());
-    (at < end && named).then_some(start..end)
 }
 
 /// Lines and corners programs draw their frames with.
@@ -256,6 +333,8 @@ fn is_this_mac(host: &str) -> bool {
 /// Finds the longest name around the cell that belongs to a file. Names may contain spaces and
 /// brackets, so only the disk can tell where one ends.
 fn find_path(text: &[char], at: usize, exists: &dyn Fn(&str) -> Option<PathBuf>) -> Option<Found> {
+    // Without any text there is nothing at the cell.
+    text.get(at)?;
     let edge = |c: char| c.is_whitespace() || is_frame(c) || "\"'`()[]{}<>,;:=|*@".contains(c);
     let starts = (0..=at)
         .rev()
@@ -646,6 +725,7 @@ mod tests {
         let env = Target::File("/usr/bin/env".into(), place);
         assert_eq!(named("bin/env:12"), Some(env));
         assert_eq!((named("bin/env -i"), named("ls")), (None, None));
+        assert_eq!((named(""), named("  ")), (None, None));
         assert_eq!(find("bin/env"), Some("/usr/bin/env".into()));
         assert_eq!(find("b/bin/env"), Some("/usr/bin/env".into()));
         assert_eq!(find("Library/Fonts"), Some("/System/Library/Fonts".into()));
@@ -710,5 +790,82 @@ mod tests {
             ]
         );
         assert!(jump("com.apple.TextEdit", app, Path::new("/a"), position).is_none());
+    }
+
+    #[test]
+    fn several_addresses_without_a_space_are_told_apart() {
+        let list = "https://a.de:1,https://b.de:1;http://c.de";
+        let markdown = "[https://a.de/b](https://a.de)";
+        let nested = "https://a.de/?b=(https://b.de,https://c.de)";
+        for (text, place, wanted) in [
+            (list, 1, Some("https://a.de:1")),
+            (list, 14, None),
+            (list, 15, Some("https://b.de:1")),
+            (list, 40, Some("http://c.de")),
+            (markdown, 3, Some("https://a.de/b")),
+            (markdown, 16, None),
+            (markdown, 20, Some("https://a.de")),
+            ("https://,https://a.de", 10, Some("https://a.de")),
+            // These belong to the address around them.
+            (nested, 20, Some(nested)),
+            (nested, 35, Some(nested)),
+        ] {
+            let found = web(&format!("{text}\n{:place$}^", ""));
+            assert_eq!(found.as_deref(), wanted, "{text} at {place}");
+        }
+    }
+
+    /// The text on a screen around its first cell.
+    fn excerpt(text: &str) -> Excerpt {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{Config, test::TermSize};
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+        let mut term = Term::new(Config::default(), &TermSize::new(60, 2), VoidListener);
+        Processor::<StdSyncHandler>::new().advance(&mut term, text.as_bytes());
+        Excerpt::new(&term, Point::new(Line(0), Column(0))).unwrap()
+    }
+
+    #[test]
+    fn what_is_on_another_computer_is_no_file_of_this_one() {
+        let attached = "\x1b]8;;file:///usr/bin\x1b\\bin\x1b]8;;\x1b\\";
+        let here = [PathBuf::from("/usr")];
+        for text in ["/usr/bin", "bin", "file:///usr/bin", attached] {
+            let target = excerpt(text).link(Some(&here)).map(|l| l.target);
+            assert_eq!(target, Some(Target::File("/usr/bin".into(), None)));
+            assert_eq!(excerpt(text).link(None), None, "{text}");
+        }
+        let target = excerpt("https://a.de").link(None).map(|l| l.target);
+        assert_eq!(target, Some(Target::Web("https://a.de".into())));
+    }
+
+    #[test]
+    fn letters_with_marks_are_read_as_a_whole() {
+        let folder = std::env::temp_dir().join(format!("crust-marks-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        // The way the system itself writes them.
+        let name = "fu\u{308}r.txt";
+        fs::write(folder.join(name), "").unwrap();
+        fs::write(folder.join("fur.txt"), "").unwrap();
+        let find = |text: &str| excerpt(text).link(Some(std::slice::from_ref(&folder)));
+        let link = find(&format!("{name}:12 a")).unwrap();
+        let place = Some(Position {
+            line: 12,
+            column: None,
+        });
+        assert_eq!(link.target, Target::File(folder.join(name), place));
+        let cells = (link.start.column.0, link.end.column.0);
+        assert_eq!(cells, (0, "für.txt:12".chars().count() - 1));
+        let plain = find("fur.txt").unwrap().target;
+        assert_eq!(plain, Target::File(folder.join("fur.txt"), None));
+        fs::remove_dir_all(&folder).unwrap();
+
+        let web = |text: &str| excerpt(text).link(None).unwrap().target;
+        assert_eq!(
+            web("https://a.de/u\u{308}/b c"),
+            Target::Web("https://a.de/u\u{308}/b".into())
+        );
+        // Nobody sees that one, and it is not meant.
+        let cut = "https://a.de/b\u{200b} c";
+        assert_eq!(web(cut), Target::Web("https://a.de/b".into()));
     }
 }

@@ -6,6 +6,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::input::words;
 use crate::{conversation, kube, ssh};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -21,8 +22,10 @@ pub enum Ending {
 impl Ending {
     /// Finds out from the last lines on the screen how a command has ended.
     fn of(command: &str, screen: &str) -> Ending {
-        let program = command.split(' ').next().unwrap_or_default();
-        if program.rsplit('/').next() == Some("ssh") {
+        let program = words(command).into_iter().next().unwrap_or_default();
+        // It can also be a setting, and the path in there may end with anything.
+        let is_setting = program.split('/').next().is_some_and(|s| s.contains('='));
+        if !is_setting && program.rsplit('/').next() == Some("ssh") {
             ssh::ending(screen)
         } else if conversation::is_one(command) {
             Ending::Normal
@@ -144,8 +147,9 @@ impl Connection {
     }
 
     /// The user has pressed Return, so the offer is accepted or gone. That depends on what is at the
-    /// prompt, the last line of `screen`.
-    pub fn user_entered(&mut self, screen: impl FnOnce() -> String, now: Instant) {
+    /// prompt, the last line of `screen`. It may end with a right prompt, so what stands `before` the
+    /// cursor counts as well.
+    pub fn user_entered(&mut self, screen: impl FnOnce() -> String, before: &str, now: Instant) {
         // What is typed in there is for the other side.
         if self.current.is_some() {
             return;
@@ -154,7 +158,7 @@ impl Connection {
         let line = screen.trim_end().lines().last().unwrap_or_default();
         if std::mem::take(&mut self.offered)
             && let Some(command) = &self.lost
-            && line.ends_with(command.as_str())
+            && (line.ends_with(command.as_str()) || before.ends_with(command.as_str()))
         {
             self.accepted = Some(now);
         }
@@ -202,7 +206,7 @@ mod tests {
         assert!(!c.is_waiting() && c.command().is_some());
         let now = Instant::now();
         let accepted = || format!("{LOST}ssh web1  \n");
-        c.user_entered(accepted, now);
+        c.user_entered(accepted, "", now);
         assert_eq!(c.command(), None);
 
         // The server is not back yet.
@@ -210,11 +214,11 @@ mod tests {
         c.is_over(|| REFUSED.into());
         assert_eq!(c.take_prepared(), Some(offer.clone()));
         // This time it says so before anybody has seen ssh running.
-        c.user_entered(accepted, now);
+        c.user_entered(accepted, "", now);
         assert!(!c.is_overdue(now) && c.is_overdue(now + AT_LEAST));
         c.is_over(|| REFUSED.into());
         assert_eq!(c.take_prepared(), Some(offer));
-        c.user_entered(accepted, now);
+        c.user_entered(accepted, "", now);
         c.is_open("ssh web1".into());
         assert!(!c.is_overdue(now + AT_LEAST));
         c.is_over(|| "Connection to web1 closed.\n> ".into());
@@ -232,7 +236,7 @@ mod tests {
         c.user_types();
         assert_eq!(c.take_prepared(), None);
         c.offer("ssh web1".into());
-        c.user_entered(|| "> ls".into(), Instant::now());
+        c.user_entered(|| "> ls".into(), "> ls", Instant::now());
         c.is_over(|| panic!("something else was entered"));
         assert_eq!(c.command(), None);
     }
@@ -244,16 +248,17 @@ mod tests {
         let lost = "~ > k port-forward web-1 8080\nForwarding from 127.0.0.1:8080\nerror: lost connection to pod\n";
         c.user_entered(
             || "~ > k port-forward web-1 8080  \n".into(),
+            "",
             Instant::now(),
         );
         c.is_open(forward.into());
-        c.user_entered(|| panic!("that is for the pod"), Instant::now());
+        c.user_entered(|| panic!("that is for the pod"), "", Instant::now());
         c.is_over(|| format!("{lost}~ > "));
         assert_eq!(c.take_prepared().unwrap().command, forward);
 
         // Back again, and this time the user has ended it.
         let screen = format!("{lost}~ > {forward}");
-        c.user_entered(|| screen.clone(), Instant::now());
+        c.user_entered(|| screen.clone(), "", Instant::now());
         c.is_open(forward.into());
         c.is_over(|| format!("{screen}\nForwarding from 127.0.0.1:8080\n~ > "));
         assert!(!c.is_waiting());
@@ -261,5 +266,33 @@ mod tests {
         assert_eq!(below("$ x\na\nlonger $ x\nb\n$ ", "$ x"), "b\n$ ");
         assert_eq!(below("a\nb", ""), "a\nb");
         assert_eq!(below("a\nb", "$ gone"), "a\nb");
+    }
+
+    #[test]
+    fn the_program_tells_how_to_read_the_screen() {
+        for (command, screen, wanted) in [
+            (r"/Users/me/My\ Tools/ssh web1", LOST, Ending::Lost),
+            (
+                "KUBECONFIG=/Users/me/ssh kubectl logs -f web-1",
+                "error: unexpected EOF\n> ",
+                Ending::Lost,
+            ),
+        ] {
+            assert_eq!(Ending::of(command, screen), wanted, "{command}");
+        }
+    }
+
+    #[test]
+    fn an_offer_is_accepted_next_to_a_right_prompt() {
+        let now = Instant::now();
+        let accepts = |before: &str, screen: &str| {
+            let mut c = Connection::default();
+            c.offer("ssh web1".into());
+            c.user_entered(|| screen.into(), before, now);
+            c.is_overdue(now + AT_LEAST)
+        };
+        assert!(accepts("> ssh web1", "> ssh web1          [main]"));
+        assert!(!accepts("> ssh web1 -v", "> ssh web1 -v       [main]"));
+        assert!(!accepts("> ", ">                     [main]"));
     }
 }

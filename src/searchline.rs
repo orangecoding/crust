@@ -3,9 +3,8 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 
-use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::Point;
-use alacritty_terminal::term::{Term, viewport_to_point};
+use alacritty_terminal::term::Term;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject, Sel};
@@ -15,8 +14,8 @@ use objc2_foundation::*;
 
 use crate::app::{app, on_main, try_app};
 use crate::askpage::{Colors, HINTS, draw_hints};
-use crate::search::{Count, Found, Needle, Step};
-use crate::ui::{self, bar_color, mods, rect};
+use crate::search::{Count, Found, Needle, Start, Step};
+use crate::ui::{self, bar_color, is_command, mods, rect};
 
 /// Around everything, sideways and up.
 const PADDING: (f64, f64) = (16.0, 12.0);
@@ -42,8 +41,7 @@ pub struct Ivars {
     /// In a box, because views cannot align it.
     needle: RefCell<Option<Box<Needle>>>,
     count: Cell<Count>,
-    /// The last cell that was visible when the search began.
-    from: Cell<Point>,
+    from: Cell<Start>,
     field: OnceCell<Retained<NSTextField>>,
     /// What can be clicked.
     areas: RefCell<Vec<(NSRect, Act)>>,
@@ -187,17 +185,17 @@ impl SearchLine {
 
     /// Command-F: opens the line with what was looked for last, or goes back to it.
     pub fn open(&self) {
-        let Some(session) = app().active() else {
+        if app().active().is_none() {
             return;
-        };
+        }
         if !self.is_open() {
             app().close_lines();
             app().pods().close();
             let iv = self.ivars();
             iv.is_open.set(true);
-            iv.from.set(last_visible(&session.term.lock()));
+            iv.from.take();
             iv.needle.replace(Needle::new(&self.text()).map(Box::new));
-            self.go(Step::Nowhere);
+            self.go(|_| Step::Nowhere);
         }
         self.focus();
     }
@@ -227,11 +225,11 @@ impl SearchLine {
             return;
         };
         let is_first = session.term.lock().selection.is_none();
-        self.go(match act {
-            Act::Up if is_first => Step::From(self.ivars().from.get()),
-            Act::Up => Step::Up,
-            _ => Step::Down,
-        });
+        match act {
+            Act::Up if is_first => self.go(Step::From),
+            Act::Up => self.go(|_| Step::Up),
+            _ => self.go(|_| Step::Down),
+        }
     }
 
     fn act(&self, act: Act) {
@@ -273,10 +271,9 @@ impl SearchLine {
             return false;
         }
         // With something selected in the field, the menu copies that. Otherwise it is the match.
-        let char = event.charactersIgnoringModifiers();
         let editor = self.field().currentEditor();
-        let is_copy = char.is_some_and(|c| c.to_string() == "c")
-            && editor.is_some_and(|e| e.selectedRange().length == 0);
+        let is_copy =
+            is_command(event, "c") && editor.is_some_and(|e| e.selectedRange().length == 0);
         if is_copy {
             app().view().copy_selection();
         }
@@ -292,15 +289,19 @@ impl SearchLine {
         if is_nothing && let Some(session) = app().active() {
             session.term.lock().selection = None;
         }
-        self.go(Step::From(self.ivars().from.get()));
+        self.go(Step::From);
     }
 
-    fn go(&self, step: Step) {
-        let count = match (&mut *self.ivars().needle.borrow_mut(), app().active()) {
-            (Some(needle), Some(session)) => session.find(needle, step),
+    /// `step` gets the place where the search began.
+    fn go(&self, step: impl FnOnce(Point) -> Step) {
+        let iv = self.ivars();
+        let mut from = iv.from.get();
+        let count = match (&mut *iv.needle.borrow_mut(), app().active()) {
+            (Some(needle), Some(session)) => session.search(needle, &mut from, step),
             _ => Count::default(),
         };
-        self.ivars().count.set(count);
+        iv.from.set(from);
+        iv.count.set(count);
         app().layout();
         app().view().request_frame();
         self.setNeedsDisplay(true);
@@ -317,7 +318,7 @@ impl SearchLine {
             let line = app.search_line();
             line.ivars().count_due.set(false);
             if line.is_open() {
-                line.go(Step::Nowhere);
+                line.go(|_| Step::Nowhere);
             }
         });
     }
@@ -409,11 +410,6 @@ fn right_part(width: f64) -> NSRect {
     let inner = width - 2.0 * PADDING.0;
     let wide = (COUNT + KEYS).min((inner - ICON) * 2.0 / 3.0);
     rect(width - PADDING.0 - wide, PADDING.1, wide, HINTS)
-}
-
-fn last_visible<T>(term: &Term<T>) -> Point {
-    let last = Point::new(term.screen_lines() - 1, term.last_column());
-    viewport_to_point(term.grid().display_offset(), last)
 }
 
 /// What it says about the matches.

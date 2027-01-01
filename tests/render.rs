@@ -289,3 +289,71 @@ fn sample_screen() {
         std::fs::write(path, out).unwrap();
     }
 }
+
+#[test]
+fn programs_can_change_the_background() {
+    let mut s = Screen::new(10, 3);
+    s.feed("\x1b[?25l\x1b]10;#073642\x07\x1b]11;#fdf6e3\x07a\x1b[7m \x1b[m");
+    let (fg, bg) = (Rgb(0x07, 0x36, 0x42), Rgb(0xfd, 0xf6, 0xe3));
+    s.draw(1.0, true, "");
+    assert!(s.has(5, 1, bg) && !s.has(5, 1, Theme::GLAS.bg));
+    assert_eq!(
+        s.pixel(0, 0),
+        [bg.0, bg.1, bg.2, 255],
+        "also around the grid"
+    );
+    assert!(s.has(1, 0, fg), "the other way round");
+    s.feed("\x1b[2;1H\x1b[7m█\x1b[m\x1b[3;1H");
+    s.draw(1.0, true, "´");
+    assert!(s.has(0, 1, bg), "the letter in a cell like that");
+    assert!(s.has(0, 2, bg) && s.has(0, 2, fg), "and unfinished text");
+
+    s.draw(0.5, true, "");
+    let half = s.pixel(0, 0);
+    assert!(
+        half[3].abs_diff(128) <= 1,
+        "as transparent as ever: {half:?}"
+    );
+    assert!(half[0].abs_diff(bg.0 / 2) <= 1);
+
+    s.feed("\x1b]110\x07\x1b]111\x07");
+    s.draw(1.0, true, "");
+    assert!(s.has(5, 1, Theme::GLAS.bg));
+}
+
+#[test]
+fn unfinished_text_is_as_wide_as_in_the_grid() {
+    let mut s = Screen::new(10, 3);
+    s.feed("\x1b[?25l");
+    for (text, cells) in [
+        ("e", 1),
+        ("\u{1ebf}", 1),
+        ("e\u{302}\u{301}", 1),
+        ("…", 1),
+        ("語", 2),
+        ("\u{1112}\u{1161}", 2),
+        ("ế語x", 4),
+    ] {
+        s.draw(0.75, true, text);
+        let lined: Vec<_> = (0..10).filter(|c| s.has(*c, 0, Theme::GLAS.fg)).collect();
+        assert_eq!(lined, Vec::from_iter(0..cells), "{text}");
+    }
+}
+
+#[test]
+fn a_screen_full_of_emoji_has_no_gaps() {
+    let mut s = Screen::new(80, 10);
+    // Animals and things. Two of them are as narrow as a letter.
+    let all = ('\u{1f400}'..='\u{1f4fc}').filter(|c| !"\u{1f43f}\u{1f441}".contains(*c));
+    let text = String::from_iter(all);
+    s.feed(&format!("\x1b[?25l{text}"));
+    s.draw(1.0, true, "");
+    let Rgb(r, g, b) = Theme::GLAS.bg;
+    let is_blank = |c: &(usize, char)| {
+        let (col, row) = (2 * c.0 % 80, 2 * c.0 / 80);
+        let cells = [s.cell(col, row), s.cell(col + 1, row)];
+        cells.iter().flatten().all(|p| *p == [r, g, b, 255])
+    };
+    let blank = text.chars().enumerate().filter(is_blank);
+    assert_eq!(String::from_iter(blank.map(|(_, c)| c)), "");
+}

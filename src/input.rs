@@ -254,6 +254,11 @@ pub fn encode_protocol(key: &Key, p: Protocol, written: bool) -> Option<Vec<u8>>
             if key.writes() && !released && !(p.all && written) {
                 return None;
             }
+            // A dead key writes together with the next one, which is up to the input method. That goes
+            // for those with Option as well, because it is not a Meta key.
+            if key.text.is_empty() && !m.ctrl {
+                return None;
+            }
             let plain = key.plain.filter(|c| !is_function(*c))?;
             let mut out = format!("\x1b[{}", plain as u32);
             if p.alternates {
@@ -333,6 +338,11 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
+/// Whether pasted text does the same as Return somewhere, and not only in brackets.
+pub fn paste_enters(text: &str, bracketed: bool) -> bool {
+    !bracketed && text.contains(['\n', '\r'])
+}
+
 /// Writes an argument the way a shell reads it as one word.
 pub fn quote(argument: &str) -> String {
     if argument.is_empty() {
@@ -373,6 +383,41 @@ pub fn quote_path(path: &str) -> String {
         quoted.push(c);
     }
     quoted
+}
+
+/// The words of a command that was put together with `quote`.
+pub fn words(command: &str) -> Vec<String> {
+    let mut words: Vec<Vec<u8>> = Vec::new();
+    let (mut is_new, mut is_quoted) = (true, false);
+    let mut chars = command.chars();
+    while let Some(mut c) = chars.next() {
+        if c == ' ' && !is_quoted {
+            is_new = true;
+            continue;
+        }
+        if std::mem::take(&mut is_new) {
+            words.push(Vec::new());
+        }
+        // Only an empty word and one that begins with `$'` have quotes.
+        if c == '\'' || c == '$' && !is_quoted {
+            is_quoted ^= c == '\'';
+            continue;
+        }
+        let Some(word) = words.last_mut() else {
+            continue;
+        };
+        if c == '\\' {
+            c = chars.next().unwrap_or(c);
+            if is_quoted && c == 'x' {
+                let byte: String = chars.by_ref().take(2).collect();
+                word.extend(u8::from_str_radix(&byte, 16));
+                continue;
+            }
+        }
+        word.extend(c.encode_utf8(&mut [0; 4]).bytes());
+    }
+    let text = |word: Vec<u8>| String::from_utf8_lossy(&word).into_owned();
+    words.into_iter().map(text).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -695,5 +740,32 @@ mod tests {
         );
         assert_eq!(m(MouseKind::Release, 0, 0, 0, false).unwrap(), b"\x1b[M#!!");
         assert_eq!(m(MouseKind::Press, 0, 300, 0, false), None);
+    }
+
+    #[test]
+    fn dead_keys_are_left_to_the_input_method() {
+        for p in [CLAUDE, EVERYTHING] {
+            for action in [Action::Press, Action::Repeat, Action::Release] {
+                // On a German keyboard the tilde is on Option and N, and the accents have a key.
+                let tilde = pressed(45, ALT, "", 'n', 'N');
+                let accent = pressed(24, NONE, "", '´', '`');
+                let grave = pressed(24, SHIFT, "", '´', '`');
+                for key in [tilde, accent, grave] {
+                    assert_eq!(told(&Key { action, ..key }, p, false), None);
+                }
+            }
+        }
+        let control = Mods { ctrl: true, ..ALT };
+        let n = pressed(45, control, "", 'n', 'N');
+        assert_eq!(told(&n, CLAUDE, false).unwrap(), "\x1b[110;7u");
+    }
+
+    #[test]
+    fn only_some_pastes_enter_a_line() {
+        for text in ["ls\n", "ls\rpwd", "ls\r\n"] {
+            assert!(paste_enters(text, false), "{text:?}");
+            assert!(!paste_enters(text, true), "{text:?}");
+        }
+        assert!(!paste_enters("web1.example.org", false));
     }
 }

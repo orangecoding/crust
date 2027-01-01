@@ -2,6 +2,92 @@
 
 What is new in Crust, latest version first. The downloads are on the [releases page](https://github.com/orangecoding/crust/releases).
 
+## 2.7.0 (2027-01-01)
+
+This time the whole source was read from top to bottom, and this is what turned up. There is nothing new to learn. Most of it you will only notice because something no longer goes wrong.
+
+### Security
+
+- A prepared git repository could start a program on your Mac as soon as a tab was in its folder. Crust now asks git in a way that leaves such settings out.
+- An update is only installed if it is exactly the app that was checked. Before, a link inside the download could lead past the check. Installed versions still update with the old code this one time, so it counts from the update after this one.
+- Prepared output can no longer crash Crust.
+- Crust blacks out more before it asks the AI: passwords in options, `.netrc`, XML and connection strings, and Kubernetes Secrets that stand on one line or are only partly in view. A secret also stays hidden if the line that gave it away was cut off.
+- If "Folder and branch" is off, the AI really gets neither. Claude Code used to add the folder, the branch and the last commits by itself. It now runs in an empty folder then, and the same goes for tabs on a server or in a pod.
+- The label "only reads" was wrong for a number of commands, for example `git remote -v remove origin`, `git clean -fd -e -n` or `systemctl -o cat restart nginx`. If Crust doesn't know an option, it now says that the command may change something.
+- The token for Home Assistant is not sent along if the address leads on to another server. And a network where your internal address only works through a VPN no longer counts as your home.
+
+### Changed
+
+- Crust also asks before it ends a script, a pipeline, `top` or `sudo`, and before you quit while Home Assistant has not answered yet.
+- If you are in vim on a server, a suggested command goes to the clipboard and Crust tells you so. It used to end up in the text. In tmux and screen it is still typed for you, as long as Crust recognizes their status line.
+- On a server or in a pod there are no file links and no branch any more. They belonged to your Mac.
+- After you set another `KUBECONFIG` in a tab, the status bar shows no cluster until the next program confirms the new one. An `export` used to leave the old cluster there.
+- Cmd+click on a pod takes the cluster the list is from, even if you have switched since. That is why the commands are longer now and say `--context` and `-n`.
+- Cmd+Shift+K clears what is above in programs like Claude Code and no longer sends them anything. At a password prompt it leaves alone what you have typed.
+- "I Am at Home" in the settings counts for the next sentence right away. If you add the external address while you are away, press it once when you are back.
+
+### Fixed: crashes and freezes
+
+- Scrolling up while a program only scrolls a part of the screen.
+- Copying a rectangular selection that is empty at the right edge.
+- Making the window smaller right after a click that moves the cursor.
+- An answer of the AI with an empty piece of code in it.
+- Cmd+F with Chinese or Japanese characters or emoji at the end of a line.
+- A folder on a network drive that is gone. It also no longer takes the branch away from all other tabs.
+- A flood of bells or titles, a locked keychain, and a `KUBECONFIG` that isn't a regular file.
+
+### Fixed: terminal
+
+- `~`, `´`, `` ` `` and the other dead keys work in Claude Code.
+- Shift+Return keeps working in programs that run for a long time.
+- A tab closes even if its shell ends while input is still waiting. If you close one while a script is running, no shell stays behind.
+- The offer to reconnect no longer lands behind something you have already typed.
+- Search finds letters with accents no matter how they are stored. It marks matches below the visible part, and it stays where it is while new output comes in.
+- A click no longer accepts the grey suggestion of zsh.
+- A program that sets its own background color gets it.
+- You can drag a selection beyond the top, also while a line is open below.
+- The text has the right size from the start on screens without Retina.
+
+### Fixed: tabs and windows
+
+- A tab that ends in the background no longer takes the keyboard away from what you are typing in.
+- With many tabs, a click selects a tab again instead of closing it.
+- Cmd+W doesn't close a tab you cannot see.
+- Cmd+Shift+T also brings back the tabs of a window you have closed.
+- Cmd+T, Cmd+Shift+T and Cmd+1 to Cmd+9 work while the settings are in front.
+- Cmd+N and Cmd+C work with Russian, Greek and Hebrew keyboards.
+- Output goes on while Crust asks whether it may restart.
+
+### Fixed: questions to the AI
+
+- Follow-up questions work after the folder of the tab was deleted, and if the AI has forgotten the conversation, a new one begins instead of an error.
+- Code inside a list no longer swallows the rest of the answer.
+- The AI gets the output of your last command. If an older one began the same way, it could be the output of that one.
+- Cmd+C no longer empties the clipboard if there is no answer to copy.
+- Calling off a question with Esc brings back the last answer and what you had typed.
+- Commands over several lines have the right colors and the right label.
+- Commands with invisible characters in them are not offered.
+
+### Fixed: status bar
+
+- The branch is only green if git says that there is nothing to commit. Git LFS from Homebrew is found.
+- During a rebase without a branch you see the commit and not the word `detached`. Repositories with the newer reftable format show their branch.
+- Clusters like `milano-prod` are marked as production.
+- `kubectl` may take its time to sign in. Crust no longer starts it again every minute.
+- The pods list shows the actual error, and it says when the cluster doesn't answer or you are signed out.
+- The port of a dev server is also found if hundreds of programs are running.
+- Once a limit had started over, Crust could ask for the limits every 30 seconds. Now it is every five minutes again.
+
+### Fixed: settings, Home Assistant and updates
+
+- If the font of your old terminal cannot be used, you get Menlo in the same size. Before, it could be a font that isn't made for a terminal.
+- Light profiles from iTerm2 and Terminal.app are readable. If you already have one, import it again.
+- "Start at login" shows what macOS really does.
+- A damaged theme no longer resets all the other settings.
+- A mistyped address of Home Assistant stays in the field, so you can correct it.
+- Crust tells a locked keychain from a wrong token, and an error of Home Assistant has a name now.
+- If the installation in the terminal fails halfway, the version you had stays.
+
 ## 2.6.1 (2026-12-30)
 
 ### Changed

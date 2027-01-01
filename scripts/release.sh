@@ -1,6 +1,5 @@
 #!/bin/sh
-# Builds the version in Cargo.toml on this Mac and publishes it as a release on GitHub. Does the
-# same as .github/workflows/release.yml, for the days on which GitHub has no Mac to spare.
+# Builds the version in Cargo.toml on this Mac and publishes it as a release on GitHub.
 #
 #   ./scripts/release.sh             test, build, ask, publish
 #   ./scripts/release.sh --dry-run   test and build, but publish nothing
@@ -70,7 +69,7 @@ fi
 export CARGO_TARGET_DIR="$work/target"
 export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$work=/build"
 
-# The UI test needs the screen and the keyboard, so it stays out, as on GitHub.
+# The UI test needs the screen and the keyboard, so it stays out.
 say "Testing"
 cargo test --quiet --locked --lib --test render
 
@@ -100,28 +99,10 @@ case "$answer" in
     *) stop "Nothing published." ;;
 esac
 
-# Pushing the version has started the workflow as well. Whoever is second would fail, so its run
-# is called off. It may have been faster, which is what the look at the releases is for.
-active() {
-    gh api "repos/$repo/actions/workflows/release.yml/runs?head_sha=$commit" \
-        --jq '.workflow_runs[] | select(.status != "completed") | .id'
-}
-runs=$(active)
-for run in $runs; do
-    say "Calling off the release run $run on GitHub"
-    gh run cancel "$run" --repo "$repo" || true
-done
-tries=0
-while [ -n "$runs" ]; do
-    tries=$((tries + 1))
-    [ "$tries" -le 30 ] || stop "The run on GitHub does not stop. Nothing published, try again in a minute."
-    sleep 2
-    runs=$(active)
-done
-
+# Testing and building took a while, and the answer may have taken longer.
 tags=$(gh api --paginate "repos/$repo/tags" --jq '.[].name')
 if echo "$tags" | grep -qxF "v$version"; then
-    stop "GitHub was faster: $version is published already. See https://github.com/$repo/releases/tag/v$version"
+    stop "$version is published already. See https://github.com/$repo/releases/tag/v$version"
 fi
 is_on_master || stop "Somebody has pushed to master in the meantime. Nothing published."
 

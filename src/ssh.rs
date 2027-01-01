@@ -1,7 +1,7 @@
 //! Connections over SSH: which server a tab is on, and how to get back there.
 
 use crate::connection::Ending;
-use crate::input::quote;
+use crate::input::{self, quote};
 
 /// Options that come with a value, see `man ssh`.
 const WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
@@ -61,12 +61,12 @@ pub fn another(arguments: &[String]) -> Option<String> {
 }
 
 /// The server in such a command, without the user.
-pub fn server(command: &str) -> Option<&str> {
-    let mut words = command.split(' ').skip(1);
+pub fn server(command: &str) -> Option<String> {
+    let mut words = input::words(command).into_iter().skip(1);
     while let Some(word) = words.next() {
         let Some(options) = word.strip_prefix('-') else {
-            let host = word.strip_prefix("ssh://").unwrap_or(word);
-            return Some(host.rsplit('@').next().unwrap_or(host));
+            let host = word.strip_prefix("ssh://").unwrap_or(&word);
+            return host.rsplit('@').next().map(String::from);
         };
         let with_value = options.find(|c| WITH_VALUE.contains(c));
         if with_value.is_some_and(|i| i + 1 == options.len()) {
@@ -169,7 +169,19 @@ mod tests {
             ("ssh -vp2222 -i ~/key ssh://me@web1", Some("web1")),
             ("ssh -V", None),
         ] {
-            assert_eq!(server(command), wanted, "{command}");
+            assert_eq!(server(command).as_deref(), wanted, "{command}");
+        }
+        for option in [
+            "ProxyCommand=cloudflared access ssh --hostname %h",
+            "IdentityFile=/Users/me/My Keys/it's $mine",
+            "SetEnv=A=\n\u{9b} '\\x",
+            "",
+        ] {
+            let arguments = ["ssh", "-o", option, "-i", "/a b/id", "me@web1", "ls"];
+            let arguments = arguments.map(String::from);
+            let command = command(&arguments);
+            assert_eq!(input::words(&command), arguments);
+            assert_eq!(server(&command).as_deref(), Some("web1"), "{command}");
         }
     }
 

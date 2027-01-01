@@ -14,6 +14,8 @@ use objc2_foundation::*;
 
 /// The only one that is accepted. It has the form of a real one.
 pub const TOKEN: &str = "stand-in.token.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+/// With this one it never stops talking, and says nothing that helps.
+pub const CHATTER: &str = "chatter";
 /// Added to what the browser sends, says the standard.
 const MAGIC: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -25,6 +27,7 @@ pub struct StandIn {
     port: u16,
     heard: Arc<Mutex<Vec<String>>>,
     finished: Arc<Mutex<usize>>,
+    tokens: Arc<Mutex<usize>>,
 }
 
 impl StandIn {
@@ -34,17 +37,21 @@ impl StandIn {
         let heard: Arc<Mutex<Vec<String>>> = Arc::default();
         let finished: Arc<Mutex<usize>> = Arc::default();
         let (all, slow) = (heard.clone(), finished.clone());
+        let tokens: Arc<Mutex<usize>> = Arc::default();
+        let signed = tokens.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let (heard, finished) = (all.clone(), slow.clone());
+                let tokens = signed.clone();
                 // It ends with an error when the other side goes away.
-                std::thread::spawn(move || serve(stream, &heard, &finished));
+                std::thread::spawn(move || serve(stream, &heard, &finished, &tokens));
             }
         });
         StandIn {
             port,
             heard,
             finished,
+            tokens,
         }
     }
 
@@ -61,16 +68,31 @@ impl StandIn {
     pub fn finished(&self) -> usize {
         *self.finished.lock().unwrap()
     }
+
+    /// How many times somebody has shown a token, whether right or wrong.
+    pub fn tokens(&self) -> usize {
+        *self.tokens.lock().unwrap()
+    }
 }
 
-fn serve(mut stream: TcpStream, heard: &Mutex<Vec<String>>, finished: &Mutex<usize>) -> Option<()> {
+fn serve(
+    mut stream: TcpStream,
+    heard: &Mutex<Vec<String>>,
+    finished: &Mutex<usize>,
+    tokens: &Mutex<usize>,
+) -> Option<()> {
     shake_hands(&mut stream)?;
     write(
         &mut stream,
         r#"{"type":"auth_required","ha_version":"2026.12.4"}"#,
     )?;
     let auth = parse(&read(&mut stream)?)?;
-    if text(&auth, "access_token")? != TOKEN {
+    let token = text(&auth, "access_token")?;
+    *tokens.lock().unwrap() += 1;
+    if token == CHATTER {
+        return chatter(&mut stream);
+    }
+    if token != TOKEN {
         let no = r#"{"type":"auth_invalid","message":"Invalid access token or password"}"#;
         return write(&mut stream, no);
     }
@@ -102,6 +124,15 @@ fn serve(mut stream: TcpStream, heard: &Mutex<Vec<String>>, finished: &Mutex<usi
             Some(())
         };
         answer(&mut stream, id, &sentence, &conversation, work)?;
+    }
+}
+
+/// Goes on until the other side has had enough.
+fn chatter(stream: &mut TcpStream) -> Option<()> {
+    loop {
+        write(stream, "not JSON")?;
+        write(stream, r#"{"type":"event","event":{"type":"stt-start"}}"#)?;
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -152,6 +183,10 @@ fn answer(
             let late = r#"{"code":"timeout","message":"Timeout running pipeline"}"#;
             return tell("error", late);
         }
+        "chatter" => {
+            tell("run-end", "null")?;
+            return chatter(stream);
+        }
         _ => tell("intent-start", r#"{"engine":"conversation.claude"}"#)?,
     }
     match sentence {
@@ -172,6 +207,7 @@ fn answer(
             }
             tell("intent-end", &end("Im Flur ist es an."))?;
         }
+        "long" => tell("intent-end", &end(&"long ".repeat(400_000)))?,
         "silent" => tell("intent-end", &end(""))?,
         "error" => tell(
             "error",
@@ -253,9 +289,13 @@ fn write(stream: &mut TcpStream, text: &str) -> Option<()> {
     let mut frame = vec![0x81];
     match text.len() {
         n if n < 126 => frame.push(n as u8),
-        n => {
+        n if n < 1 << 16 => {
             frame.push(126);
             frame.extend((n as u16).to_be_bytes());
+        }
+        n => {
+            frame.push(127);
+            frame.extend((n as u64).to_be_bytes());
         }
     }
     frame.extend(text.as_bytes());

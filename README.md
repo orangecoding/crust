@@ -35,7 +35,7 @@ The answer appears below the terminal. If there is a command in it, a label says
 
 For that, press Cmd+K once more. The conversation is still there, and Return alone asks what the output tells you. Often that is the answer that counts. Every tab has its own conversation. It stays when you close the line with Esc, and Cmd+N clears it and begins a new one.
 
-When it gets bigger than that, Cmd+Return opens the same conversation in Claude Code itself, with all of its tools. Until then it has none. It cannot open files or run anything, it knows what Crust has sent and no more.
+When it gets bigger than that, Cmd+Return opens the same conversation in Claude Code itself, with all of its tools. Until then it has none. It cannot open files or run anything, it knows what Crust has sent and the little that is listed below.
 
 There is no account to set up and no key to enter. Crust uses the Claude Code or the Codex that is already on your Mac and signed in. The questions count toward your limits there, like any other.
 
@@ -44,6 +44,8 @@ There is no account to set up and no key to enter. Crust uses the Claude Code or
 - Your question and the output of the last command. Without one it is the screen, and of a long output the beginning and the end.
 - The folder, the git branch and the Kubernetes context.
 - On a server or in a pod, its name instead.
+
+Claude Code adds a few things by itself: the date, your shell, the version of macOS, and the whole path of the folder it runs in, with your user name if that is below your home folder. Codex does much the same, and it also reads an `AGENTS.md` in that folder. So they only run in the folder of the tab if you send it along with the first question. If you leave it out, or if the tab is on a server or in a pod, they run in an empty folder that every Mac has, and the name of yours stays here. A conversation keeps the folder it began in, also when it goes on in Claude Code itself.
 
 Nothing leaves your Mac before you ask. Crust blacks out passwords, tokens and private keys first. It knows them by their names and by their form, and in doubt it takes out too much. Still, no program recognizes every secret. The small labels below the question show what belongs to it: click one to read the whole text and to leave out parts of it. If you want to see it every time, there is a switch for that in the settings under AI. And while a program asks for a password, Crust doesn't even look.
 
@@ -72,7 +74,7 @@ To set it up, go to "Home Assistant" in the settings and enter the address, for 
 
 There are two fields for the address, and one of them is enough. The internal address is the one that only works at home. The external one works from everywhere, for example `https://home.example.org`, and Crust takes `https://` if you leave that out. The mark next to each field shows whether Crust gets through and whether the token is good there. Point at it to read more.
 
-With both, Crust picks the right one for every sentence. Once the internal address has worked, it remembers the router of that network, and from then on it only uses the internal address there. If that doesn't answer within two seconds, it takes the external one. In any other network it goes straight to the external one and never even tries the internal address, because there it could belong to somebody else, who would get your token. If you are at home and Crust doesn't know it, say with a new router, press "I Am at Home" in the settings.
+With both, Crust picks the right one for every sentence. Once the internal address has worked, it remembers the router of that network, and from then on it only uses the internal address there. That it works through a VPN doesn't count, because without the VPN you are in somebody else's network. If the internal address doesn't answer within two seconds, it takes the external one. In any other network it goes straight to the external one and never even tries the internal address, because there it could belong to somebody else, who would get your token. If you are at home and Crust doesn't know it, say with a new router or because you have added the external address somewhere else, press "I Am at Home" in the settings.
 
 Home Assistant also needs an assistant, and your devices have to be exposed to it, otherwise it doesn't know them. The assistant is usually there already. "How to configure" at the top explains both with pictures, and its buttons open the right pages of your server.
 
@@ -102,7 +104,7 @@ There is no hotkey yet. The tour at the first start asks for one at the end. If 
 
 A short tour shows what is where: the questions, Home Assistant, the pods and the git branch, and how to set up the first two. What you see there are examples, nothing is sent and nothing runs. It comes once, and Esc ends it. To see it again, choose "Show Tour" in the menu "Crust", or in the one of the icon in the menu bar if you have switched off the Dock icon.
 
-Crust looks for your existing setup and takes over colors, font and transparency: from the default iTerm2 profile if there is one, otherwise from the default profile of Terminal.app. Later you can import an `.itermcolors` or `.terminal` file in the settings. Whatever your shell sets up itself (prompt, `LS_COLORS` and so on) works as usual, because every tab starts your login shell.
+Crust looks for your existing setup and takes over colors, font and transparency: from the default iTerm2 profile if there is one, otherwise from the default profile of Terminal.app. (Terminal keeps the font of most of its own profiles to itself. You get Menlo then, in the same size.) Later you can import an `.itermcolors` or `.terminal` file in the settings. Whatever your shell sets up itself (prompt, `LS_COLORS` and so on) works as usual, because every tab starts your login shell.
 
 ## The hotkey
 
@@ -166,7 +168,7 @@ In a narrow window the graphs go first. You can also switch the whole bar off.
 
 ### Git
 
-Inside a repository the status bar shows the branch, without any setup in your shell. It is green if there is nothing to commit, yellow if there is, and red if there are conflicts. The numbers behind it:
+Inside a repository the status bar shows the branch, without any setup in your shell. It is green if there is nothing to commit, yellow if there is, and red if there are conflicts. If git cannot say, for example because the repository belongs to another user, it has the color of the text and no numbers. In a tab that is on a server or in a pod there is no branch, because the one of this Mac would be the wrong one. The numbers behind it:
 
 | | |
 | --- | --- |
@@ -183,7 +185,7 @@ An unfinished merge, rebase or the like is named there, too. A repository can br
 
 The status bar shows the context and the namespace the next `kubectl` would use. It turns red if one of the names, or that of the cluster, looks like production: `prod`, `prd` or `live`, but not `non-prod` or `preprod`. Point at it for the full names. In a tab that is connected over SSH there is nothing, because the server has its own idea of that.
 
-Crust reads this from the files `kubectl` uses. If a tab has its own `KUBECONFIG`, Crust finds out from the next program you run in it. When your shell sets it at the start, a new tab shows nothing until then, rather than the wrong cluster.
+Crust reads this from the files `kubectl` uses. If a tab has its own `KUBECONFIG`, Crust finds out from the next program you run in it. When your shell sets it at the start, a new tab shows nothing until then, rather than the wrong cluster. The same goes for a tab after you have set another one there.
 
 Click on it and a list opens above the status bar: the pods in that namespace, with their status, how many containers are ready, the restarts and the age. What is broken comes first, and pods of finished jobs are left out. It keeps itself up to date every few seconds. Type to filter it, choose with the mouse or with the arrow keys.
 
@@ -194,7 +196,7 @@ For the list and the config, Crust calls your `kubectl` (or `oc`) in the backgro
 
 If a `port-forward`, a `logs -f` or a shell in a pod breaks off, the same command is back at the prompt and Return starts it again, just like with SSH. If you end it with Ctrl+C or `exit`, it stays that way. Commands with a pipe or a `>` are left alone, and so is `logs -f` when the pod simply ends, because it says nothing then.
 
-Hold Cmd and click on a pod in the output of `kubectl get pods`, or on something like `pod/web-1`, and choose between its logs, its description and a shell. The command goes to the prompt with the namespace and context of the list, and it is yours to run or to change. If the tab is busy, it goes to a new one. When Crust cannot tell for sure which namespace or cluster the list was from, for instance with `-n $NS`, there is no menu.
+Hold Cmd and click on a pod in the output of `kubectl get pods`, or on something like `pod/web-1`, and choose between its logs, its description and a shell. The command goes to the prompt with the namespace and context of the list, and it is yours to run or to change. If the tab is busy, it goes to a new one. When Crust cannot tell for sure which namespace or cluster the list was from, for instance with `-n $NS` or inside tmux, there is no menu.
 
 You can switch off the part in the status bar in the settings, and the list with it. All of this knows `kubectl`, `kubecolor` and `oc`, also behind an alias, but not k9s.
 
@@ -250,7 +252,7 @@ Hold Cmd and point at a web address or a file name, and it gets underlined if th
 - Text files in the app that belongs to them. If the name is followed by a line number (`src/app.rs:12:5`), Xcode, VS Code and its relatives, Zed, Sublime Text and the JetBrains IDEs jump there.
 - Pictures, PDFs and folders the way the Finder would.
 
-File names count from the folder of the tab or from the top of its git repository, and they may contain spaces. Nothing is ever run by a click. Scripts open as text, and apps, disk images and other binaries are only shown in the Finder.
+File names count from the folder of the tab or from the top of its git repository, and they may contain spaces. On a server or in a pod they are no links, because the files are not on this Mac. Nothing is ever run by a click. Scripts open as text, and apps, disk images and other binaries are only shown in the Finder.
 
 ## Code in color
 
@@ -315,7 +317,7 @@ To find out about new versions it asks GitHub for the address of the latest rele
 
 Option types characters like `@` and `[` on a German keyboard. It is not a Meta key.
 
-If a program is still running in a tab, Crust asks before it closes the tab. You can switch the question off in the settings. Quitting and closing the whole window still ask.
+If a program is still running in a tab, Crust asks before it closes the tab. You can switch the question off in the settings. Quitting and closing the whole window still ask. Quitting also asks while Home Assistant has not answered yet, because it would stop halfway.
 
 ## Good to know
 
@@ -353,7 +355,7 @@ Raise the version in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follow
 
 It runs the tests, builds the last commit, signs it and asks before it publishes anything. With `--dry-run` it only builds the zip. GitHub used to do this after every push, but too often it had no Mac to spare.
 
-The certificate for that is self-made, by [certificate.sh](scripts/certificate.sh). It costs nothing and Apple does not know it, but it tells macOS and Crust that two versions come from the same person. The secret half is in `~/.config/crust/signing.pem` and must not get lost: without it no installed Crust accepts another update. If you publish a fork, make your own and put its mark into `install.sh`.
+The certificate for that is self-made, by [certificate.sh](scripts/certificate.sh). It costs nothing and Apple does not know it, but it tells macOS and Crust that two versions come from the same person. The secret half is in `~/.config/crust/signing.pem` and must not get lost: without it no installed Crust accepts another update. If you publish a fork, you need your own: delete `resources/signing.crt`, run `certificate.sh` and put the mark it prints into `install.sh`. Then replace `orangecoding/crust` with your repository in `install.sh`, `scripts/release.sh`, `src/install.rs`, `src/updates.rs` and this README. Otherwise your Crust looks for updates here, and refuses them because they have my signature.
 
 Terminal emulation comes from [alacritty_terminal](https://crates.io/crates/alacritty_terminal).
 

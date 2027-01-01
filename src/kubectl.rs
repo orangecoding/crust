@@ -164,7 +164,11 @@ fn failure(output: &Output) -> Failure {
             "kubectl said nothing for {seconds} seconds. It may be waiting for you to sign in."
         ));
     }
-    Failure::of(&output.complaint)
+    match Failure::of(&output.complaint) {
+        // Some of these programs say first which page they are about to open.
+        Failure::Other(text) if output.is_late => Failure::SignedOut(text),
+        failure => failure,
+    }
 }
 
 /// Where programs are: the places the shell knows, and those where kubectl and what it needs to
@@ -610,5 +614,18 @@ mod tests {
                 "kubectl said nothing for 30 seconds. It may be waiting for you to sign in.".into()
             )
         );
+        // Asked again every minute, this would open one page after the other.
+        let browser = "Attempting to open your default browser.";
+        let says = |complaint: &str, is_late| {
+            failure(&Output {
+                text: Vec::new(),
+                complaint: complaint.into(),
+                is_late,
+            })
+        };
+        assert_eq!(says(browser, true), Failure::SignedOut(browser.into()));
+        assert_eq!(says(browser, false), Failure::Other(browser.into()));
+        let slow = "Get \"https://10.0.0.1:6443/api\": net/http: TLS handshake timeout";
+        assert_eq!(says(slow, true), Failure::Unreachable(slow.into()));
     }
 }

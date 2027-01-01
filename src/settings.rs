@@ -11,6 +11,7 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 
 use crate::app::app;
+use crate::askpage::Colors;
 use crate::config::{Animation, BLUR, DURATION, FONT_SIZES, NOBODY, OPACITY, Settings};
 use crate::home::{self, Address, Home};
 use crate::homehelp;
@@ -162,6 +163,7 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _: &NSNotification) {
             app().check_assistant();
+            app().check_login();
             // The same goes for those who have just made a token, or let Crust into the network.
             let is_seen = !self.controls().pages[Page::Home as usize].isHidden();
             if is_seen && app().home_state().is_worth_another_try() {
@@ -315,14 +317,17 @@ define_class!(
 
         #[unsafe(method(signIn:))]
         fn sign_in(&self, _sender: Option<&AnyObject>) {
+            // With the path that is still being typed.
+            self.controls().window.makeFirstResponder(None);
             app().sign_in();
         }
 
         #[unsafe(method(assistantChanged:))]
         fn assistant_changed(&self, sender: &NSPopUpButton) {
-            // A path that is still being typed belongs to the one before.
-            self.controls().window.makeFirstResponder(None);
+            // Saving a path also brings the menu back to what is saved.
             let name = sender.titleOfSelectedItem().unwrap_or_default();
+            // One that is still being typed belongs to the one before.
+            self.controls().window.makeFirstResponder(None);
             app().set_assistant(Assistant::from_name(&name.to_string()));
         }
 
@@ -379,6 +384,7 @@ define_class!(
 
         #[unsafe(method(homeIsHere:))]
         fn home_is_here(&self, _sender: Option<&AnyObject>) {
+            self.controls().window.makeFirstResponder(None);
             app().claim_home();
         }
 
@@ -593,6 +599,17 @@ impl SettingsWindow {
         };
         if had_token || !token.is_empty() {
             app().set_home_token(&token);
+        }
+        if !app().is_keeping_home_token() {
+            field.setStringValue(&token_shown(&app().settings()));
+        }
+    }
+
+    /// The token has got into the keychain or out of it, or has not. Something else that was typed
+    /// in the meantime stays.
+    pub fn home_token_kept(&self, token: &str) {
+        let field = &self.controls().home_token;
+        if typed_token(&field.stringValue().to_string()).as_deref() == Some(token) {
             field.setStringValue(&token_shown(&app().settings()));
         }
     }
@@ -708,7 +725,7 @@ impl SettingsWindow {
         let c = self.controls();
         let state = app().home_state();
         // Not while somebody is typing there, and what is no address stays to be corrected.
-        let is_wrong = matches!(state, home::State::NoAddress(_));
+        let is_wrong = app().home_marks().contains(&home::Mark::NoAddress);
         let fields = [
             (&c.home_server, &s.home_server),
             (&c.home_outside, &s.home_outside),
@@ -732,7 +749,7 @@ impl SettingsWindow {
         let is_elsewhere = state == home::State::Good(home::Way::Elsewhere);
         let asks = is_elsewhere && network::router().is_some();
         c.home_here.setHidden(!asks);
-        if c.home_token.currentEditor().is_none() {
+        if c.home_token.currentEditor().is_none() && !app().is_keeping_home_token() {
             c.home_token.setStringValue(&token_shown(s));
         }
         self.allow_create();
@@ -1309,6 +1326,13 @@ define_class!(
             } else {
                 (NSColor::controlBackgroundColor(), NSColor::separatorColor())
             };
+            // On that ground, the text needs the colors of the theme as well.
+            let (strong, weak) = if is_in_tour {
+                let colors = Colors::new(&app().settings().theme);
+                (colors.text, colors.light)
+            } else {
+                (NSColor::labelColor(), NSColor::secondaryLabelColor())
+            };
             fill.setFill();
             shape.fill();
             edge.setStroke();
@@ -1322,9 +1346,9 @@ define_class!(
                 false => "Click to record",
             };
             let (text, color) = match (&*label, recording) {
-                (_, true) => (prompt.as_str(), NSColor::secondaryLabelColor()),
-                (Some(l), _) => (l.as_str(), NSColor::labelColor()),
-                (None, _) => (invitation, NSColor::secondaryLabelColor()),
+                (_, true) => (prompt.as_str(), weak),
+                (Some(l), _) => (l.as_str(), strong),
+                (None, _) => (invitation, weak),
             };
             let font = ui::font(13.0, unsafe { NSFontWeightRegular });
             ui::draw_text(text, &font, &color, NSTextAlignment::Center, bounds);

@@ -2,6 +2,7 @@
 
 use objc2_foundation::{NSString, NSUserDefaults};
 
+use crate::font;
 use crate::home::{Address, Home};
 use crate::hotkey::Hotkey;
 use crate::limits::Assistant;
@@ -122,7 +123,7 @@ impl Default for Settings {
         Settings {
             theme_name: "Glas".into(),
             theme: Theme::GLAS,
-            font: "Menlo-Regular".into(),
+            font: font::USUAL.into(),
             font_size: 11.0,
             opacity: 0.8,
             blur: 45.0,
@@ -168,10 +169,10 @@ fn path(prefs: &NSUserDefaults, key: &str) -> String {
     path.map(|p| p.to_string()).unwrap_or_default()
 }
 
-/// On, unless somebody has switched it off.
+/// On, unless somebody has switched it off. With `defaults write`, a "true" may well be a word.
 fn switch(prefs: &NSUserDefaults, key: &str) -> bool {
     let key = NSString::from_str(key);
-    prefs.objectForKey(&key).is_none() || prefs.doubleForKey(&key) != 0.0
+    prefs.objectForKey(&key).is_none() || prefs.boolForKey(&key)
 }
 
 impl Settings {
@@ -253,19 +254,27 @@ impl Settings {
             prefs.objectForKey(&key).map(|_| prefs.doubleForKey(&key))
         };
         let switch = |key: &str| switch(prefs, key);
+        // Those that are off until somebody wants them.
+        let is_on = |key: &str| prefs.boolForKey(&NSString::from_str(key));
         let within = |v: f64, r: std::ops::RangeInclusive<f64>| v.clamp(*r.start(), *r.end());
 
-        let theme = Theme::parse(&text("theme")?)?;
+        prefs.objectForKey(&NSString::from_str("theme"))?;
         let d = Settings::default();
+        // One that is damaged must not take everything else with it.
+        let theme = text("theme").and_then(|t| Theme::parse(&t));
+        let theme_name = text("themeName").filter(|_| theme.is_some());
         let hotkey = number("hotkeyCode").map(|code| Hotkey {
             code: code as u16,
             modifiers: number("hotkeyModifiers").unwrap_or(0.0) as u32,
             label: text("hotkeyLabel").unwrap_or_default(),
         });
         Some(Settings {
-            theme_name: text("themeName").unwrap_or(d.theme_name),
-            theme,
-            font: text("font").unwrap_or(d.font),
+            theme_name: theme_name.unwrap_or(d.theme_name),
+            theme: theme.unwrap_or(d.theme),
+            // Earlier versions have taken over such a name from Terminal.
+            font: text("font")
+                .filter(|f| !font::is_private(f))
+                .unwrap_or(d.font),
             font_size: within(number("fontSize").unwrap_or(d.font_size), FONT_SIZES),
             opacity: within(number("opacity").unwrap_or(d.opacity), OPACITY),
             blur: within(number("blur").unwrap_or(d.blur), BLUR),
@@ -278,7 +287,7 @@ impl Settings {
             limits: switch("claudeLimits"),
             ask: switch("askAI"),
             black_out: switch("blackOutSecrets"),
-            preview: number("showBeforeSending").is_some_and(|v| v != 0.0),
+            preview: is_on("showBeforeSending"),
             claude_path: path(prefs, "claudePath"),
             codex_path: path(prefs, "codexPath"),
             home_server: path(prefs, "homeAssistantServer"),
@@ -287,7 +296,7 @@ impl Settings {
                 let all = path(prefs, "homeAssistantNetworks");
                 all.split_whitespace().map(String::from).collect()
             },
-            home_token: number("homeAssistantToken").is_some_and(|v| v != 0.0),
+            home_token: is_on("homeAssistantToken"),
             dock_icon: switch("dockIcon"),
             start_at_login: switch("startAtLogin"),
             restore_tabs: switch("restoreTabs"),
@@ -373,6 +382,8 @@ impl Settings {
 mod tests {
     use super::*;
     use objc2::AnyThread;
+    use objc2::rc::Retained;
+    use objc2_foundation::NSArray;
 
     #[test]
     fn settings_survive_saving() {
@@ -517,5 +528,90 @@ mod tests {
         });
         assert_eq!((s.font_size, s.opacity, s.blur), (15.0, 0.5, 64.0));
         assert_eq!(s.theme.bg, crate::theme::Rgb(1, 2, 3));
+    }
+
+    /// Preferences of a test, gone at the end. With a path for a name they stay out of the folder
+    /// of the user, where macOS would leave an empty file behind.
+    struct Own(Retained<NSUserDefaults>, String);
+
+    impl Own {
+        fn new(name: &str) -> Own {
+            // The same in every run, because macOS writes an empty file there a moment after the end.
+            let name = format!("crust-test-{name}");
+            let name = std::env::temp_dir()
+                .join(name)
+                .to_string_lossy()
+                .into_owned();
+            let suite = NSString::from_str(&name);
+            let prefs = NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&suite));
+            Own(prefs.unwrap(), name)
+        }
+
+        fn write(&self, key: &str, value: &str) {
+            let (key, value) = (NSString::from_str(key), NSString::from_str(value));
+            unsafe { self.0.setObject_forKey(Some(&value), &key) };
+        }
+    }
+
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let suite = NSString::from_str(&self.1);
+            self.0.removePersistentDomainForName(&suite);
+        }
+    }
+
+    #[test]
+    fn a_damaged_theme_takes_nothing_else_with_it() {
+        let prefs = Own::new("damaged");
+        let mut s = Settings {
+            theme_name: "Mine".into(),
+            theme: Theme {
+                bg: crate::theme::Rgb(1, 2, 3),
+                ..Theme::GLAS
+            },
+            codex_path: "~/codex".into(),
+            home_token: true,
+            dock_icon: false,
+            ..Default::default()
+        };
+        s.save(&prefs.0);
+        assert_eq!(Settings::load(&prefs.0), Some(s.clone()));
+        (s.theme_name, s.theme) = ("Glas".into(), Theme::GLAS);
+        prefs.write("theme", "nonsense");
+        assert_eq!(Settings::load(&prefs.0), Some(s.clone()));
+        // Not even a text.
+        let (list, key) = (NSArray::<NSString>::new(), NSString::from_str("theme"));
+        unsafe { prefs.0.setObject_forKey(Some(&list), &key) };
+        assert_eq!(Settings::load(&prefs.0), Some(s));
+        prefs.0.removeObjectForKey(&key);
+        assert_eq!(Settings::load(&prefs.0), None, "the first start");
+    }
+
+    #[test]
+    fn a_switch_can_be_a_word() {
+        let prefs = Own::new("words");
+        Settings::default().save(&prefs.0);
+        for (word, on) in [("true", true), ("YES", true), ("1", true), ("false", false)] {
+            for key in ["blackOutSecrets", "showBeforeSending", "homeAssistantToken"] {
+                prefs.write(key, word);
+            }
+            let s = Settings::load(&prefs.0).unwrap();
+            assert_eq!([s.black_out, s.preview, s.home_token], [on; 3], "{word}");
+        }
+        prefs.write("checkUpdates", "YES");
+        assert!(Settings::first(&prefs.0).check_updates);
+    }
+
+    #[test]
+    fn a_private_font_is_not_kept() {
+        let prefs = Own::new("font");
+        let mut s = Settings {
+            font: ".AppleSystemUIFont".into(),
+            font_size: 12.0,
+            ..Default::default()
+        };
+        s.save(&prefs.0);
+        s.font = "Menlo-Regular".into();
+        assert_eq!(Settings::load(&prefs.0), Some(s));
     }
 }

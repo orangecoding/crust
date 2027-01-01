@@ -22,16 +22,16 @@ use objc2_foundation::*;
 use crate::agent::{self, Asking, Event, Question};
 use crate::app::{app, on_main, try_app};
 use crate::askpage::{AskPage, Colors, HINTS, Hit, SIGN, draw_hints};
-use crate::context::{Context, Source};
+use crate::context::{self, Context, Source};
 use crate::git;
 use crate::input::key;
-use crate::limits;
+use crate::limits::{self, Assistant};
 use crate::links;
 use crate::session::{self, Session};
 use crate::settings::Page;
 use crate::talk::{Act, Notice, Partner, Phase, Talk};
 use crate::tour::Shown;
-use crate::ui::{self, bar_color, mods, rect};
+use crate::ui::{self, bar_color, is_command, mods, rect};
 use crate::verdict::Verdict;
 use crate::view::set_pasteboard;
 
@@ -346,7 +346,7 @@ impl AskLine {
 
     /// Opens the field for the first question or another one, about what is in the terminal by now.
     fn ask(&self, session: &Session, draft: &str) {
-        let Some(partner) = partner(session) else {
+        let Some(partner) = partner() else {
             return;
         };
         // Then not even a look at the screen.
@@ -361,13 +361,13 @@ impl AskLine {
                 let nothing = Context::new(Source::Screen, "");
                 Talk::new(Phase::Away, nothing, partner.clone())
             });
-            talk.is_followed = talk.phase == Phase::Answered;
             talk.set_partner(partner);
-            (talk.context, talk.draft) = (context, draft.into());
+            talk.open(context, draft);
             if is_secret {
                 talk.phase = Phase::Notice(Notice::Password);
             } else {
                 talk.phase = Phase::Asking;
+                talk.choose_folder();
                 is_possible(talk);
             }
         }
@@ -456,7 +456,8 @@ impl AskLine {
                 if let Some(text) = self.with(|talk| match talk.phase {
                     Phase::Preview => message(talk).0,
                     _ => talk.to_copy(),
-                }) {
+                }) && !text.is_empty()
+                {
                     set_pasteboard(&text);
                 }
             }
@@ -483,13 +484,8 @@ impl AskLine {
         }
         let act = match event.keyCode() {
             key::RETURN | key::ENTER => Act::GoOn,
-            _ => {
-                let char = event.charactersIgnoringModifiers();
-                match char.is_some_and(|c| c.to_string() == "n") {
-                    true => Act::New,
-                    false => return false,
-                }
-            }
+            _ if is_command(event, "n") => Act::New,
+            _ => return false,
         };
         let is_offered = self.with(|talk| match act {
             Act::GoOn => talk.conversation.is_some(),
@@ -593,10 +589,9 @@ impl AskLine {
             return;
         };
         if is_possible(talk) {
+            talk.choose_folder();
             let (text, _) = message(talk);
-            talk.question = talk.wording().into();
-            talk.answer.clear();
-            (talk.phase, talk.number, talk.user_types) = (Phase::Busy, number, false);
+            talk.submit(number);
             let question = Question {
                 assistant: talk.partner.assistant,
                 program: talk.partner.program.clone(),
@@ -607,6 +602,8 @@ impl AskLine {
             talk.asking = Some(Asking::new(question, move |event| {
                 on_main(move |app| app.ask_line().heard(id, number, event));
             }));
+        } else {
+            talk.bring_back();
         }
         drop(talks);
         self.update();
@@ -626,15 +623,15 @@ impl AskLine {
             drop(talks);
             return self.send(id);
         }
-        let quiet = talk.user_types;
+        let (quiet, news) = (talk.user_types, talk.news());
         drop(talks);
         if !is_over {
             return self.update_soon();
         }
-        app().answered(id);
+        app().answered(id, news);
         self.update();
         let is_here = app().active().is_some_and(|s| s.id == id);
-        if is_here && !quiet && !self.has_focus() {
+        if is_here && !quiet && !self.has_focus() && !app().is_naming_tab() {
             self.focus();
         }
     }
@@ -649,6 +646,11 @@ impl AskLine {
             return;
         };
         let mut id = session.id;
+        if session.is_full_elsewhere() {
+            set_pasteboard(&command);
+            self.with(|talk| talk.phase = Phase::Notice(Notice::Full));
+            return self.update();
+        }
         if session.takes_commands() || session.far().is_some() {
             session.suggest_instead(command.clone());
         } else {
@@ -776,10 +778,19 @@ impl AskLine {
         }
     }
 
-    /// Takes the keyboard after a change of the tab, if the user was typing here before.
+    /// Another tab is about to be selected.
+    pub fn leave(&self) {
+        let has_focus = self.has_focus();
+        self.with_own(|talk| talk.has_keyboard = has_focus);
+    }
+
+    /// Takes the keyboard after a change of the tab, if the user was typing here before. Otherwise
+    /// a command meant for the shell would end up in the question.
     pub fn selected(&self) {
-        let phase = self.phase();
-        if matches!(phase, Some(Phase::Asking | Phase::Preview)) {
+        let types = |talk: &mut Talk| {
+            talk.has_keyboard && matches!(talk.phase, Phase::Asking | Phase::Preview)
+        };
+        if self.with(types) == Some(true) {
             self.focus();
         }
     }
@@ -818,7 +829,9 @@ impl AskLine {
             // The title is above it, and the hints below.
             y += LINE;
             let paper = inner - SIDE - 18.0;
-            let page = parts.page.show_message(paper - 28.0, &colors, &text);
+            let rules = rules_for(talk).and_then(|_| context::rules_in(&text));
+            let page = &parts.page;
+            let page = page.show_message(paper - 28.0, &colors, &text, rules);
             let room = most - y - 2.0 * GAP - HINTS - PADDING.1;
             let height = (page + 24.0).min(room).max(120.0);
             rows.paper = Some(rect(PADDING.0, y, paper, height));
@@ -1081,7 +1094,7 @@ fn home() -> PathBuf {
 }
 
 /// The one from the settings. `None` if nobody is to be asked.
-fn partner(session: &Session) -> Option<Partner> {
+fn partner() -> Option<Partner> {
     let settings = app().settings();
     let assistant = settings.asks()?;
     let home = home();
@@ -1089,7 +1102,8 @@ fn partner(session: &Session) -> Option<Partner> {
     Some(Partner {
         assistant,
         program: program.unwrap_or_default(),
-        directory: agent::place(session.directory(), &home),
+        // Each conversation chooses its own.
+        directory: agent::place(None),
     })
 }
 
@@ -1108,16 +1122,17 @@ fn collect(session: &Session) -> Context {
     context
 }
 
+/// An assistant knows them already if it goes on.
+fn rules_for(talk: &Talk) -> Option<Assistant> {
+    let is_new = talk.conversation.is_none();
+    is_new.then_some(talk.partner.assistant)
+}
+
 fn message(talk: &Talk) -> (String, usize) {
-    // It knows them already if it goes on.
-    let rules = talk
-        .conversation
-        .is_none()
-        .then_some(talk.partner.assistant);
     let black_out = app().settings().black_out;
     let home: &Path = &home();
     talk.context
-        .message(talk.parts, talk.wording(), rules, black_out, home)
+        .message(talk.parts, talk.wording(), rules_for(talk), black_out, home)
 }
 
 /// Changes to a notice if there is nobody to ask or nothing left of the limits.

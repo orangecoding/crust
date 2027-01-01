@@ -25,7 +25,7 @@ use crate::homechat::{Act, HomeChat};
 use crate::input::key;
 use crate::settings::Page;
 use crate::tour::Shown;
-use crate::ui::{self, bar_color, mods, rect};
+use crate::ui::{self, bar_color, is_command, mods, rect};
 
 /// Around everything, sideways and up.
 const PADDING: (f64, f64) = (16.0, 14.0);
@@ -366,8 +366,7 @@ impl HomeLine {
         if !mods(event).cmd || !self.has_focus() {
             return false;
         }
-        let char = event.charactersIgnoringModifiers();
-        let is_new = char.is_some_and(|c| c.to_string() == "n")
+        let is_new = is_command(event, "n")
             && self.chat(|chat| chat.hints().iter().any(|h| h.2 == Act::New)) == Some(true);
         if is_new {
             self.act(Act::New);

@@ -174,7 +174,8 @@ pub fn install(pressed: extern "C" fn()) -> bool {
 pub struct Registration(*mut c_void);
 
 impl Registration {
-    /// Fails if another app has already claimed the key.
+    /// Fails if macOS does not take the key. That other apps use it as well is no reason: several
+    /// may have the same one, and macOS does not say who they are.
     pub fn new(key: &Hotkey) -> Option<Registration> {
         let mut out = ptr::null_mut();
         let id = EventHotKeyId {

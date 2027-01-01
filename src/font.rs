@@ -14,6 +14,15 @@ use objc2_core_text::{
 
 use crate::boxdraw;
 
+/// Stands in for fonts that are not there.
+pub const USUAL: &str = "Menlo-Regular";
+
+/// Whether this is one of the fonts macOS keeps for its own windows. Their names begin with a dot,
+/// and most have letters of uneven width, which fall apart in the cells of a terminal.
+pub fn is_private(name: &str) -> bool {
+    name.starts_with('.')
+}
+
 /// Fonts that carry the icons many prompts use. The first one installed serves as a fallback.
 const ICON_FONTS: [&str; 5] = [
     "SymbolsNFM",
@@ -44,7 +53,7 @@ pub struct FontSet {
 }
 
 impl FontSet {
-    /// `size` is in pixels. An unknown name falls back to Menlo.
+    /// `size` is in pixels. An unknown name falls back to Menlo, and so does a private one.
     pub fn new(name: &str, size: f64) -> FontSet {
         let regular = load(name, size);
         let styled = |traits| {
@@ -161,12 +170,9 @@ fn load(name: &str, size: f64) -> CFRetained<CTFont> {
             font.post_script_name().to_string() == name || font.family_name().to_string() == name;
         found.then_some(font)
     };
-    let font = find(name).unwrap_or_else(|| unsafe {
-        CTFont::with_name(
-            &CFString::from_static_str("Menlo-Regular"),
-            size,
-            ptr::null(),
-        )
+    let wanted = Some(name).filter(|name| !is_private(name));
+    let font = wanted.and_then(find).unwrap_or_else(|| unsafe {
+        CTFont::with_name(&CFString::from_static_str(USUAL), size, ptr::null())
     });
     let Some(icons) = ICON_FONTS.iter().find_map(|n| find(n)) else {
         return font;
@@ -314,5 +320,16 @@ mod tests {
         assert!(e.colored);
         assert!(e.width <= 2 * f.cell_width + 3 && e.height <= f.cell_height + 3);
         assert!(e.data.chunks(4).any(|p| p[3] > 200 && p[0] != p[2]));
+    }
+
+    #[test]
+    fn private_fonts_fall_back_to_menlo() {
+        let menlo = FontSet::new(USUAL, 22.0);
+        let widths = |f: &FontSet| ["i", "W"].map(|c| f.render(c, false, false, 1).unwrap().width);
+        for name in [".AppleSystemUIFont", ".SFNS-Regular"] {
+            let font = FontSet::new(name, 22.0);
+            assert_eq!(font.cell_width, menlo.cell_width, "{name}");
+            assert_eq!(widths(&font), widths(&menlo), "{name}");
+        }
     }
 }

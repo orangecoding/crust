@@ -1225,6 +1225,21 @@ fn script(folder: &std::path::Path) {
     wait("without a name it finds one itself", || {
         main_window().title().to_string() == "/usr/bin"
     });
+    main_do(|| command(T, "t"));
+    wait("another one", || tabs() == (3, 4));
+    run_line("sleep 2; exit");
+    main_do(|| command(18, "1"));
+    main_do(|| mouse(NSEventType::LeftMouseDown, middle(0), 2));
+    wait("it ends while the first one gets a name", || {
+        tabs() == (0, 3)
+    });
+    pause(200);
+    assert!(main_do(has_field), "the name keeps the keyboard");
+    press_command(F, "f");
+    pause(200);
+    assert!(main_do(has_field), "and then the search has it");
+    press(ESCAPE, "\u{1b}");
+    wait("and the terminal after that", has_terminal_focus);
 
     println!("servers");
     let welcomes = || screen().matches("welcome to web1").count();
@@ -1320,11 +1335,11 @@ fn script(folder: &std::path::Path) {
     wait("a command for the pod is at the prompt", || {
         screen()
             .trim_end()
-            .ends_with("> kubectl describe pod -n shop web-x2k4p")
+            .ends_with("> kubectl describe pod --context staging -n shop web-x2k4p")
     });
     choose(1, "web-7d9f8");
     wait("another one takes its place", || {
-        let logs = "> kubectl logs -f --tail=100 -n shop web-7d9f8";
+        let logs = "> kubectl logs -f --tail=100 --context staging -n shop web-7d9f8";
         screen().trim_end().ends_with(logs)
     });
     main_do(|| key(8, "\u{3}", NSEventModifierFlags::Control));
@@ -1340,9 +1355,9 @@ fn script(folder: &std::path::Path) {
             let screen = screen();
             tabs().1 == 2
                 && screen.contains("> KUBECONFIG=")
-                && screen
-                    .trim_end()
-                    .ends_with("/staging kubectl exec -it web-7d9f8 -- sh")
+                && screen.trim_end().ends_with(
+                    "/staging kubectl exec -it --context staging -n shop web-7d9f8 -- sh",
+                )
         },
     );
     main_do(|| command(W, "w"));
@@ -1351,6 +1366,10 @@ fn script(folder: &std::path::Path) {
     run_line("clear; export KUBECONFIG=$ZDOTDIR/eu-prod; $ZDOTDIR/kubectl get pods");
     wait("another cluster", move || shows("Context: eu-prod"));
     main_do(|| save(&part("CrustStatusBar"), folder, "production"));
+    // Nobody can read a line that is typed while a program is still running.
+    wait("the prompt after it", || {
+        screen().contains("CrashLoopBackOff") && screen().trim_end().ends_with('>')
+    });
     run_line("clear; KUBECONFIG=$ZDOTDIR/staging $ZDOTDIR/kubectl get pods");
     wait("listed", || screen().contains("CrashLoopBackOff"));
     pause(2300);
@@ -1483,7 +1502,8 @@ fn script(folder: &std::path::Path) {
         phase() == Some(Phase::Asking) && ask_line().frame().size.height > 150.0
     });
     main_do(|| type_question("which"));
-    press_command(N, "n");
+    // The letter of this key on a Russian keyboard. Shortcuts go by the one it has with Command.
+    press_command(N, "т");
     wait("Command-N begins a new one and keeps the question", || {
         let first = main_window().firstResponder();
         let editor = first.and_then(|f| f.downcast::<NSTextView>().ok());
@@ -2002,6 +2022,11 @@ fn script(folder: &std::path::Path) {
             && part("CrustStatusBar").isHidden()
     });
     picture("tour-1");
+    let promises = || card().contains("blacks out passwords");
+    assert!(main_do(promises));
+    main_do(|| app().change(|s| s.black_out = false));
+    assert!(!main_do(promises), "not if that is switched off");
+    main_do(|| app().change(|s| s.black_out = true));
     press_command(K, "k");
     press_command(T, "t");
     press_command(W, "w");
@@ -2318,6 +2343,28 @@ fn script(folder: &std::path::Path) {
     wait("and one again, with its path", || {
         says("signed in to your Claude plan") && path(None) == fake
     });
+    main_do(|| {
+        let field: Retained<NSTextField> = control(sel!(assistantPathChanged:));
+        settings().unwrap().makeFirstResponder(Some(&field));
+        let editor = settings().unwrap().firstResponder().unwrap();
+        let none = NSRange::new(NSNotFound as usize, 0);
+        let editor = editor.downcast::<NSTextView>().unwrap();
+        unsafe { editor.insertText_replacementRange(ns_string!("/typed"), none) };
+        choose("Codex");
+    });
+    let (chosen, typed) = main_do(|| {
+        let s = app().settings();
+        (s.assistant, s.claude_path.clone())
+    });
+    assert_eq!(chosen, Some(Assistant::Codex), "right after typing a path");
+    assert_eq!(typed, "/typed", "which belongs to the one before");
+    main_do(|| {
+        choose("Claude Code");
+        path(Some(&fake));
+    });
+    wait("back to the first one", || {
+        says("signed in to your Claude plan") && limits().contains("42%") && path(None) == fake
+    });
     main_do(|| unsafe { control::<NSButton>(sel!(explainAssistantPath:)).performClick(None) });
     let help = || window_with("-o BatchMode");
     wait("the question mark shows the script", || help().is_some());
@@ -2380,6 +2427,10 @@ fn script(folder: &std::path::Path) {
     let hide = watch_toggle();
     wait("hidden", || {
         !main_window().isVisible() && NSApplication::sharedApplication(mtm()).isHidden()
+    });
+    main_do(|| {
+        let app = NSApplication::sharedApplication(mtm());
+        unsafe { app.sendAction_to_from(sel!(closeTab:), None, None) };
     });
     pause(500);
     let show = watch_toggle();
@@ -2477,6 +2528,14 @@ fn script(folder: &std::path::Path) {
     wait("settings open again", || {
         settings().is_some_and(|w| w.isKeyWindow())
     });
+    let count = tabs_now().1;
+    main_do(|| command(T, "t"));
+    wait("a new tab takes the keyboard from them", move || {
+        tabs().1 == count + 1 && main_window().isKeyWindow()
+    });
+    main_do(|| command(W, "w"));
+    wait("closed", move || tabs().1 == count);
+    main_do(|| settings().unwrap().makeKeyWindow());
     main_do(|| app().set_dock_icon(false));
     pause(500);
     wait(
@@ -2578,6 +2637,23 @@ fn script(folder: &std::path::Path) {
     wait("the hotkey brings back a fresh one", || {
         main_window().isVisible() && tabs().1 == 1
     });
+    main_do(|| command(T, "t"));
+    wait("with a second one", || {
+        tabs() == (1, 2) && main_window().isKeyWindow()
+    });
+    press_command(F, "f");
+    wait("somebody searches", || app().search_line().is_open());
+    main_do(|| main_window().performClose(None));
+    wait("the red button ends both", || {
+        !main_window().isVisible() && tabs().1 == 0 && saved_tabs().is_empty()
+    });
+    main_do(press_hotkey);
+    wait("and nothing of them is left", || {
+        main_window().isVisible()
+            && tabs() == (0, 1)
+            && !app().search_line().is_open()
+            && has_terminal_focus()
+    });
 
     println!("footprint");
     pause(1500);
@@ -2659,14 +2735,18 @@ fn home_assistant(folder: &std::path::Path) {
     });
     assert!(main_do(is_saved), "looking at the token does not change it");
     main_do(|| app().set_home_token(""));
-    main_do(|| {
+    wait("the token is gone", || !app().settings().home_token);
+    let (shown, has_token) = main_do(|| {
         let token: Retained<NSTextField> = control(sel!(homeTokenChanged:));
         settings().unwrap().makeFirstResponder(Some(&token));
         let editor = settings().unwrap().firstResponder().unwrap();
         let none = NSRange::new(NSNotFound as usize, 0);
         let editor = editor.downcast::<NSTextView>().unwrap();
         unsafe { editor.insertText_replacementRange(&NSString::from_str(TOKEN), none) };
+        let shown = token.stringValue().to_string();
+        (shown, app().settings().home_token)
     });
+    assert!(shown == TOKEN && !has_token, "not before it is saved");
     wait("a pasted token is tried immediately", is_good);
     assert!(main_do(is_saved), "and saved");
     let enter = |text: &str| {
@@ -2679,6 +2759,22 @@ fn home_assistant(folder: &std::path::Path) {
     let no_address = State::NoAddress("ha local".into());
     assert_eq!(main_do(|| app().home_state()), no_address);
     assert_eq!(main_do(|| app().settings().home_server.clone()), address);
+    let server_field = || {
+        let field: Retained<NSTextField> = control(sel!(homeServerChanged:));
+        field.stringValue().to_string()
+    };
+    main_do(|| choose_tab("AI"));
+    main_do(|| choose_tab("Home Assistant"));
+    assert_eq!(main_do(|| app().home_state()), no_address, "still there");
+    assert_eq!(main_do(server_field), "ha local");
+    main_do(|| app().set_home_token("two words"));
+    assert_eq!(main_do(|| app().home_state()), State::NoToken);
+    assert_eq!(main_do(server_field), "ha local");
+    main_do(|| app().set_home_token(TOKEN));
+    wait("after the token, the address is wrong again", || {
+        !app().is_keeping_home_token() && app().home_state() == no_address
+    });
+    assert_eq!(main_do(server_field), "ha local");
     let typed = format!("{address}/lovelace/0");
     assert_eq!(main_do(|| enter(&typed)), address);
     wait("connected again", is_good);
@@ -2864,6 +2960,18 @@ fn home_assistant(folder: &std::path::Path) {
     wait("Command-K takes the place", || {
         open() == (true, false) && phase() == Some(Phase::Asking) && has_field()
     });
+    main_do(|| main_window().makeFirstResponder(Some(&part("CrustTerminalView"))));
+    main_do(|| command(T, "t"));
+    wait("another tab", || tabs() == (1, 2));
+    main_do(|| command(18, "1"));
+    wait("the question does not take the keyboard either", || {
+        tabs() == (0, 2) && open() == (true, false) && has_terminal()
+    });
+    main_do(|| command(19, "2"));
+    main_do(|| command(W, "w"));
+    wait("also not after a tab was closed", || {
+        tabs() == (0, 1) && open() == (true, false) && has_terminal()
+    });
     main_do(|| command(H, "h"));
     wait("and Command-H takes it back", || {
         open() == (false, true) && phase().is_none() && is_ready()
@@ -2887,7 +2995,8 @@ fn home_assistant(folder: &std::path::Path) {
         turns().last() == Some(&clock)
             && app().active().unwrap().running().as_deref() == Some("sleep")
     });
-    let (before, other) = (server.heard().len(), StandIn::start());
+    let reached = || (server.heard().len(), server.tokens());
+    let (before, other) = (reached(), StandIn::start());
     main_do(|| {
         app().change(|s| {
             s.home_outside = other.address();
@@ -2898,7 +3007,7 @@ fn home_assistant(folder: &std::path::Path) {
     wait("from elsewhere a sentence takes the other address", || {
         other.heard().len() == 1 && turns().len() == 3 && is_ready()
     });
-    assert_eq!(server.heard().len(), before);
+    assert_eq!(reached(), before, "nor does the token go there");
     main_do(|| {
         app().set_home_servers("", "");
         app().set_home_token("");
@@ -2957,15 +3066,20 @@ fn two_addresses(folder: &std::path::Path, address: &str) {
         });
     };
     assert!(main_do(|| by(Way::Only)));
-    let known = main_do(networks);
-    assert_eq!(known, std::slice::from_ref(&router), "it has worked here");
+    // The server on this Mac is as far away from the router as one behind a VPN.
+    assert!(main_do(networks).is_empty(), "that it works is not enough");
     assert_eq!(main_do(marks), ["●", ""]);
 
     let outside = other.address();
     main_do(|| enter(sel!(homeOutsideChanged:), &outside));
+    wait("without a word it takes the other one", || {
+        by(Way::Elsewhere) && asks() && !app().is_at_home()
+    });
+    main_do(|| unsafe { control::<NSButton>(sel!(homeIsHere:)).performClick(None) });
     wait("at home it takes the address for that", || by(Way::Inside));
     wait("and both are good", || marks() == ["●", "●"]);
     assert!(!main_do(asks));
+    assert_eq!(main_do(networks), std::slice::from_ref(&router));
     picture("home-8");
     let strange = "0:0:0:0:0:1".to_string();
     main_do(|| {
@@ -2990,7 +3104,21 @@ fn two_addresses(folder: &std::path::Path, address: &str) {
     main_do(|| enter(sel!(homeServerChanged:), &gone));
     wait("it helps if nobody answers at home", || by(Way::Outside));
     assert_eq!(main_do(marks), ["✕", "●"]);
+    assert!(main_do(|| app().is_at_home()), "also for a sentence");
     picture("home-10");
+    // One that listens and says nothing, so that the check takes its time.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    silent.set_nonblocking(true).unwrap();
+    let slow = format!("http://{}", silent.local_addr().unwrap());
+    main_do(|| enter(sel!(homeServerChanged:), &slow));
+    for _ in 0..3 {
+        main_do(|| app().check_home());
+    }
+    wait("and if somebody takes too long", || by(Way::Outside));
+    let visits = std::iter::from_fn(|| silent.accept().ok()).count();
+    assert_eq!(visits, 1, "one check at a time is enough");
+    main_do(|| enter(sel!(homeServerChanged:), &gone));
+    wait("nobody again", || by(Way::Outside));
     // macOS may just be asking whether Crust may use the local network.
     main_do(|| app().check_home());
     pause(1500);
@@ -3008,21 +3136,24 @@ fn two_addresses(folder: &std::path::Path, address: &str) {
         enter(sel!(homeOutsideChanged:), "");
         enter(sel!(homeServerChanged:), address);
     });
-    wait("one is enough", || by(Way::Only));
+    wait("one is enough", || by(Way::Only) && !app().is_at_home());
     assert_eq!(main_do(marks), ["●", ""]);
 
     main_do(|| {
         app().change(|s| {
+            s.home_server = gone;
             s.home_outside = outside;
-            s.home_networks.clear();
         });
         app().set_home_token(TOKEN);
     });
     wait("whoever has just typed the token is at home", || {
-        by(Way::Inside)
+        by(Way::Outside) && app().is_at_home()
     });
-    main_do(|| enter(sel!(homeOutsideChanged:), ""));
-    wait("one again", || by(Way::Only));
+    main_do(|| {
+        enter(sel!(homeOutsideChanged:), "");
+        enter(sel!(homeServerChanged:), address);
+    });
+    wait("one again", || by(Way::Only) && !app().is_at_home());
 }
 
 /// Tells about a new version, and installs it if it can.

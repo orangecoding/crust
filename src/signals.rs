@@ -14,6 +14,15 @@ const LONGEST: usize = 4096;
 /// have not been taken back, and more than 4096 of them would end the app.
 pub const MOST_REQUESTS: usize = 2000;
 
+/// From so many on it is time to make the library forget them. Programs that clean up after
+/// themselves have taken them back long ago, but only the library knows that.
+pub const MANY_REQUESTS: usize = MOST_REQUESTS / 2;
+
+/// The mode in which the library collects output instead of showing it, and the only sequence that
+/// ends this at once.
+const COLLECTING: u16 = 2026;
+const SHOW_IT: u64 = u64::from_be_bytes(*b"\x1b[?2026l");
+
 /// Answer to the question whether this terminal understands the status protocol.
 pub const STATUS_ANSWER: &[u8] =
     b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
@@ -60,9 +69,18 @@ pub struct Status {
 }
 
 /// How often and when programs asked for the keyboard protocol.
+///
+/// The library keeps a list for each of its two screens and does not tell how long they are. So this
+/// counts what can be in there at most: all that have gone to the library, without those it had
+/// already dealt with when it forgot its lists.
 #[derive(Debug)]
 pub struct Requests {
-    count: AtomicUsize,
+    /// So many have gone to the library,
+    sent: AtomicUsize,
+    /// it has surely dealt with so many of them,
+    settled: AtomicUsize,
+    /// and so many it has forgotten.
+    forgotten: AtomicUsize,
     /// Milliseconds since `start`.
     last: AtomicU64,
     start: Instant,
@@ -71,7 +89,9 @@ pub struct Requests {
 impl Default for Requests {
     fn default() -> Requests {
         Requests {
-            count: AtomicUsize::new(0),
+            sent: AtomicUsize::new(0),
+            settled: AtomicUsize::new(0),
+            forgotten: AtomicUsize::new(0),
             last: AtomicU64::new(0),
             start: Instant::now(),
         }
@@ -80,7 +100,15 @@ impl Default for Requests {
 
 impl Requests {
     pub fn count(&self) -> usize {
-        self.count.load(Ordering::Acquire)
+        // In this order, since the other number can only get up to this one.
+        let forgotten = self.forgotten.load(Ordering::Acquire);
+        self.sent.load(Ordering::Acquire) - forgotten
+    }
+
+    /// How many of them `forget` would take off.
+    pub fn forgettable(&self) -> usize {
+        let forgotten = self.forgotten.load(Ordering::Acquire);
+        self.settled.load(Ordering::Acquire) - forgotten
     }
 
     /// Milliseconds since the last one.
@@ -89,15 +117,22 @@ impl Requests {
         now.saturating_sub(self.last.load(Ordering::Acquire))
     }
 
+    /// The library has just forgotten its lists, and the terminal is still locked. What it has not
+    /// dealt with yet will be on them later, so that goes on counting.
     pub fn forget(&self) {
-        self.count.store(0, Ordering::Release);
+        let settled = self.settled.load(Ordering::Acquire);
+        self.forgotten.store(settled, Ordering::Release);
     }
 
     /// Returns whether one more is fine.
     fn note(&self) -> bool {
         let now = self.start.elapsed().as_millis() as u64;
         self.last.store(now, Ordering::Release);
-        self.count.fetch_add(1, Ordering::AcqRel) < MOST_REQUESTS
+        let is_fine = self.count() < MOST_REQUESTS;
+        if is_fine {
+            self.sent.fetch_add(1, Ordering::AcqRel);
+        }
+        is_fine
     }
 }
 
@@ -106,12 +141,23 @@ enum At {
     #[default]
     Text,
     Escape,
-    /// Inside of a control sequence. True once there was a `>`.
-    Control(bool),
+    /// Inside of a control sequence.
+    Control(Control),
     /// Inside of a message to the terminal.
     Message,
     /// The escape character that may end the message.
     MessageEscape,
+}
+
+/// What a control sequence has said so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Control {
+    /// There was a `>`.
+    asks: bool,
+    /// The number that is just coming in.
+    number: u16,
+    /// One of the numbers before it was `COLLECTING`.
+    collects: bool,
 }
 
 #[derive(Debug, Default)]
@@ -119,9 +165,21 @@ pub struct Scanner {
     at: At,
     message: Vec<u8>,
     pub requests: Arc<Requests>,
+    /// The last eight bytes, as long as there is something to look at.
+    recent: u64,
+    /// The library may be collecting output. It can also stop by itself, but nobody hears of that.
+    is_collected: bool,
 }
 
 impl Scanner {
+    /// The library has got all the output so far. Unless it collects that, it is done with it.
+    pub fn settle(&self) {
+        if !self.is_collected {
+            let sent = self.requests.sent.load(Ordering::Acquire);
+            self.requests.settled.store(sent, Ordering::Release);
+        }
+    }
+
     /// Looks through output on its way to the terminal emulation.
     pub fn scan(&mut self, output: &mut [u8], mut found: impl FnMut(Signal)) {
         const ESC: u8 = 0x1b;
@@ -133,9 +191,11 @@ impl Scanner {
                     None => return,
                 }
                 self.at = At::Escape;
+                self.recent = ESC.into();
                 continue;
             }
             let byte = output[i];
+            self.recent = self.recent << 8 | u64::from(byte);
             self.at = match (self.at, byte) {
                 (At::Message, ESC) => At::MessageEscape,
                 (At::MessageEscape, b'\\') | (At::Message, 0x07) => {
@@ -156,23 +216,41 @@ impl Scanner {
                         At::Text
                     }
                 }
-                (At::Escape | At::MessageEscape, b'[') => At::Control(false),
+                (At::Escape | At::MessageEscape, b'[') => At::Control(Control::default()),
                 (At::Escape | At::MessageEscape, b']') => {
                     self.message.clear();
                     At::Message
                 }
-                // Other control characters take effect without ending the sequence.
-                (at, 0..0x20 | 0x7f) => at,
-                (At::Control(_), b'>') => At::Control(true),
-                (At::Control(true), b'u') => {
+                // Other control characters take effect without ending the sequence, and what is not
+                // ASCII is passed over.
+                (at, 0..0x20 | 0x7f..) => at,
+                (At::Control(c), b'0'..=b'9') => At::Control(Control {
+                    number: c
+                        .number
+                        .saturating_mul(10)
+                        .saturating_add((byte - b'0').into()),
+                    ..c
+                }),
+                (At::Control(c), 0x20..0x40) => At::Control(Control {
+                    asks: c.asks || byte == b'>',
+                    number: 0,
+                    collects: c.collects || c.number == COLLECTING,
+                }),
+                (At::Control(c), b'h') if c.collects || c.number == COLLECTING => {
+                    self.is_collected = true;
+                    At::Text
+                }
+                (At::Control(_), b'l') => {
+                    self.is_collected &= self.recent != SHOW_IT;
+                    At::Text
+                }
+                (At::Control(Control { asks: true, .. }), b'u') => {
                     if !self.requests.note() {
                         // Makes it a sequence that has no meaning.
                         output[i] = b'z';
                     }
                     At::Text
                 }
-                (At::Control(_), 0x40..) => At::Text,
-                (at @ At::Control(_), _) => at,
                 _ => At::Text,
             };
             i += 1;
@@ -320,6 +398,9 @@ pub fn readable(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alacritty_terminal::vte::ansi::{
+        Handler, KeyboardModes, NamedPrivateMode, PrivateMode, Processor, StdSyncHandler,
+    };
 
     fn scan(scanner: &mut Scanner, output: &str) -> Vec<Signal> {
         let mut found = Vec::new();
@@ -432,5 +513,153 @@ mod tests {
         let kept = flood.iter().filter(|b| **b == b'u').count();
         assert_eq!(kept, MOST_REQUESTS - 2);
         assert!(flood.ends_with(b"\x1b[>1z"));
+    }
+
+    /// The same numbers every time.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, end: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as usize % end
+        }
+    }
+
+    /// Keeps the two lists of requests like the library, but tells how long they are.
+    #[derive(Default)]
+    struct Lists {
+        here: usize,
+        other: usize,
+        /// All requests there have ever been.
+        all: usize,
+    }
+
+    impl Handler for Lists {
+        fn push_keyboard_mode(&mut self, _: KeyboardModes) {
+            self.here += 1;
+            self.all += 1;
+        }
+
+        fn pop_keyboard_modes(&mut self, count: u16) {
+            self.here = self.here.saturating_sub(count.into());
+        }
+
+        fn set_private_mode(&mut self, mode: PrivateMode) {
+            if mode == PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor) {
+                std::mem::swap(&mut self.here, &mut self.other);
+            }
+        }
+    }
+
+    #[test]
+    fn sees_every_request_that_the_library_sees() {
+        for request in [
+            &b"\x1b[>1\x80u"[..],
+            b"\x1b\x80[>1u",
+            b"\x1b\xc3\xbc[>\xff1u",
+        ] {
+            let mut scanner = Scanner::default();
+            scanner.scan(&mut request.to_vec(), |_| {});
+            assert_eq!(scanner.requests.count(), 1, "{request:?}");
+        }
+        const PARTS: [&[u8]; 24] = [
+            b"\x1b",
+            b"[",
+            b">",
+            b"1",
+            b"u",
+            b"\x1b[",
+            b"\x1b[>",
+            b"\x1b[>1u",
+            b"]",
+            b"9;",
+            b"\x07",
+            b"\\",
+            b"\x80",
+            b"\x9b",
+            b"\xc3\xbc",
+            b"\xff",
+            b"\x7f",
+            b"\x18",
+            b"\x1a",
+            b"\n",
+            b" ",
+            b"?",
+            b"P",
+            b"x",
+        ];
+        let mut random = Random(7);
+        let (mut seen, mut all) = (0, 0);
+        for _ in 0..30_000 {
+            let mut output = Vec::new();
+            for _ in 0..12 {
+                output.extend(PARTS[random.below(PARTS.len())]);
+            }
+            let mut lists = Lists::default();
+            Processor::<StdSyncHandler>::new().advance(&mut lists, &output);
+            let mut scanner = Scanner::default();
+            let (first, second) = output.split_at_mut(random.below(12));
+            scanner.scan(first, |_| {});
+            scanner.scan(second, |_| {});
+            let count = scanner.requests.count();
+            assert!(count >= lists.all, "{count} of {}: {output:?}", lists.all);
+            seen += count;
+            all += lists.all;
+        }
+        assert!(all > 5000 && seen < all + all / 20, "{seen} of {all}");
+    }
+
+    /// Everything the reader and the rest of the app do, at random, with programs that only want to
+    /// make the lists as long as possible.
+    #[test]
+    fn the_lists_of_requests_never_get_too_long() {
+        let request = |count: usize| b"\x1b[>1u".repeat(count);
+        let (mut longest, mut forgot, mut all) = (0, 0, 0);
+        for seed in 1..=40 {
+            let mut random = Random(seed);
+            let mut scanner = Scanner::default();
+            let (mut lists, mut library) = (Lists::default(), Processor::<StdSyncHandler>::new());
+            // What has been read, but not been handed on yet.
+            let mut buffer = Vec::new();
+            for _ in 0..400 {
+                let mut output = match random.below(12) {
+                    0..4 => request(random.below(900)),
+                    4 => b"\x1b[<900u".to_vec(),
+                    5 => b"\x1b[?1049h".to_vec(),
+                    6 => b"\x1b[?2026h".to_vec(),
+                    7 => b"\x1b[?2026l".to_vec(),
+                    8 => b"\x1b[?1;2026;5h\x1b[?2026;1l".to_vec(),
+                    9 => b"\x1b[?2026l\x1b[?2026h".to_vec(),
+                    10 => b"\x1b[?2026".to_vec(),
+                    _ => b"text\x1b[".to_vec(),
+                };
+                scanner.scan(&mut output, |_| {});
+                buffer.extend(output);
+                if random.below(2) == 0 {
+                    library.advance(&mut lists, &buffer);
+                    buffer.clear();
+                    scanner.settle();
+                }
+                if random.below(6) == 0 {
+                    library.stop_sync(&mut lists);
+                }
+                if random.below(4) == 0 {
+                    forgot += scanner.requests.forgettable();
+                    (lists.here, lists.other) = (0, 0);
+                    scanner.requests.forget();
+                }
+                longest = longest.max(lists.here.max(lists.other));
+                assert!(longest <= MOST_REQUESTS, "{longest} with {seed}");
+            }
+            all += lists.all;
+        }
+        // It has to come close, and go on afterwards.
+        assert!(longest > MOST_REQUESTS * 9 / 10, "{longest}");
+        assert!(
+            forgot > 20 * MOST_REQUESTS && all > forgot / 2,
+            "{forgot} of {all}"
+        );
     }
 }

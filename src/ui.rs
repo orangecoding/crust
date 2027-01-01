@@ -212,6 +212,14 @@ pub fn mods(event: &NSEvent) -> Mods {
     }
 }
 
+/// Whether it is Command with this letter and without Shift. A layout without Latin letters, like
+/// the Russian one, still has them for Command, which is also where the menus find theirs.
+pub fn is_command(event: &NSEvent, letter: &str) -> bool {
+    let m = mods(event);
+    let typed = event.charactersByApplyingModifiers(NSEventModifierFlags::Command);
+    m.cmd && !m.shift && typed.is_some_and(|c| c.to_string() == letter)
+}
+
 /// Asks before something that cannot be undone. Returns true if the user agrees.
 pub fn confirm(mtm: MainThreadMarker, question: &str, detail: &str, button: &str) -> bool {
     let alert = NSAlert::new(mtm);

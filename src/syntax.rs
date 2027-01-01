@@ -373,16 +373,72 @@ fn by_language(name: &str) -> Option<&'static Language> {
 pub fn color_code(code: &str, language: &str) -> Option<Vec<Kinds>> {
     let language = by_language(language)?;
     let rows: Vec<Row> = code.lines().map(|l| l.chars().collect()).collect();
-    let mut kinds = language.color(&rows);
-    if has(language.files, "sh") {
-        for (row, kinds) in rows.iter().zip(&mut kinds) {
-            mark_programs(row, kinds);
-        }
+    if !has(language.files, "sh") {
+        return Some(language.color(&rows));
     }
-    Some(kinds)
+    // Here a command or a text in it often goes on in the next line.
+    let script = rows.join(&'\n');
+    let mut kinds = language.color_script(&script);
+    mark_programs(&script, &mut kinds);
+    let mut rest = &kinds[..];
+    let line = |row: &Row| {
+        let (line, below) = rest.split_at(row.len());
+        rest = below.get(1..).unwrap_or_default();
+        line.to_vec()
+    };
+    Some(rows.iter().map(line).collect())
 }
 
-/// The first word, and the first one after everything that begins another command.
+/// Where a text in a shell ends whose quote is at `i`. `None` if it never ends, or if that is only
+/// an apostrophe.
+fn end_of_shell_string(script: &[char], i: usize) -> Option<usize> {
+    let rest = &script[i..];
+    let before = script[..i].iter().rev();
+    if rest[0] == '"' || before.clone().next() == Some(&'$') {
+        return end_of_string(rest);
+    }
+    // What a program has said can be in there as well, such as "can't open".
+    let is_letter = |c: Option<&char>| c.is_some_and(|c| c.is_alphabetic());
+    let mut word = before.clone().take_while(|c| !c.is_whitespace());
+    if is_letter(rest.get(1)) && is_letter(before.clone().next()) && word.all(|c| c.is_alphabetic())
+    {
+        return None;
+    }
+    // A backslash means nothing in there.
+    let length = rest[1..].iter().position(|c| *c == '\'')?;
+    Some(length + 2)
+}
+
+/// The word that ends a text in the lines below, from what stands behind `<<`.
+fn end_word(rest: &[char]) -> Option<Vec<char>> {
+    let rest = rest.strip_prefix(&['-']).unwrap_or(rest);
+    let blanks = rest.iter().take_while(|c| **c == ' ').count();
+    let word = rest[blanks..]
+        .iter()
+        .take_while(|c| !c.is_whitespace() && !"|&;()<>".contains(**c));
+    let word: Vec<char> = word.filter(|c| !"'\"\\".contains(**c)).copied().collect();
+    // With a number behind it, it is a calculation.
+    word.first()
+        .is_some_and(|c| !c.is_ascii_digit())
+        .then_some(word)
+}
+
+/// How long such a text is, together with the word at its end. `None` if that never comes.
+fn length_of_document(below: &[char], end: &[char]) -> Option<usize> {
+    let mut length = 0;
+    for line in below.split(|c| *c == '\n') {
+        length += line.len();
+        let tabs = line.iter().take_while(|c| **c == '\t').count();
+        if &line[tabs..] == end {
+            return Some(length);
+        }
+        length += 1;
+    }
+    None
+}
+
+/// The first word, and the first one after everything that begins another command, such as the next
+/// line.
 fn mark_programs(row: &[char], kinds: &mut [Option<Kind>]) {
     const BEFORE: &str = "if elif else then while until do time exec sudo";
     const AROUND: &str = "for case select function in done fi esac";
@@ -390,16 +446,22 @@ fn mark_programs(row: &[char], kinds: &mut [Option<Kind>]) {
     let mut i = 0;
     while i < row.len() {
         let before = i.checked_sub(1).map(|b| row[b]);
-        if matches!(kinds[i], Some(Kind::Text | Kind::Comment)) || row[i] == ' ' {
+        if row[i] == '\n' && kinds[i].is_none() {
+            // Behind a backslash the same command goes on, except in a comment.
+            is_next |= before != Some('\\') || kinds[i - 1] == Some(Kind::Comment);
+            i += 1;
+        } else if row[i] == '\\' && row.get(i + 1) == Some(&'\n') {
+            i += 1;
+        } else if matches!(kinds[i], Some(Kind::Text | Kind::Comment)) || row[i].is_whitespace() {
             // A program in quotes is rare, and what follows it is not one.
-            is_next &= row[i] == ' ';
+            is_next &= row[i].is_whitespace();
             i += 1;
         } else if "|&;(".contains(row[i]) {
             // Not `\;` of find, and not `2>&1`.
             is_next = !matches!(before, Some('\\' | '>' | '<'));
             i += 1;
         } else {
-            let ends = |c: &char| " |&;()<>".contains(*c);
+            let ends = |c: &char| c.is_whitespace() || "|&;()<>".contains(*c);
             let length = row[i..].iter().position(ends).unwrap_or(row.len() - i);
             let word: String = row[i..i + length].iter().collect();
             // A variable for the command, as in `LANG=C ls`.
@@ -475,6 +537,45 @@ impl Language {
             kinds
         };
         rows.iter().map(line).collect()
+    }
+
+    /// The same for a whole script of a shell. A text in quotes goes on over several lines there,
+    /// and so does one behind `<<EOF`.
+    fn color_script(&self, script: &[char]) -> Kinds {
+        let mut kinds = vec![None; script.len()];
+        // The end of a text that begins below this line.
+        let mut document = None;
+        let mut i = 0;
+        while i < script.len() {
+            let rest = &script[i..];
+            let line = || rest.iter().position(|c| *c == '\n').unwrap_or(rest.len());
+            let (length, kind) = match script[i] {
+                '\n' => {
+                    i += 1;
+                    let end: Option<Vec<char>> = document.take();
+                    let length = end.and_then(|end| length_of_document(&script[i..], &end));
+                    (length.unwrap_or(0), Some(Kind::Text))
+                }
+                '\\' => (2.min(rest.len()), None),
+                '"' | '\'' => match end_of_shell_string(script, i) {
+                    Some(length) => (length, Some(Kind::Text)),
+                    None if script[i] == '"' => (line(), Some(Kind::Text)),
+                    None => (1, None),
+                },
+                _ if self.is_comment(script, i) => (line(), Some(Kind::Comment)),
+                '<' if starts_with(rest, "<<<") => (3, None),
+                '<' if starts_with(rest, "<<") => {
+                    document = document.or_else(|| end_word(&rest[2..]));
+                    (2, None)
+                }
+                _ => self.token(script, i),
+            };
+            if kind.is_some() {
+                kinds[i..i + length].fill(kind);
+            }
+            i += length;
+        }
+        kinds
     }
 
     /// What the first line on the screen is in the middle of. Nobody can see that, but the lines
@@ -591,7 +692,7 @@ impl Language {
     fn is_comment(&self, row: &[char], i: usize) -> bool {
         let mut signs = self.line_comments.split(' ');
         // Those with a single character also appear in the middle of words, as in `$#` or a URL.
-        let alone = i == 0 || row[i - 1] == ' ';
+        let alone = i == 0 || row[i - 1].is_whitespace();
         signs.any(|s| starts_with(&row[i..], s) && (s.len() > 1 || alone))
     }
 
@@ -607,6 +708,10 @@ impl Language {
         }
         if markup && (c == '>' || starts_with(rest, "/>") || starts_with(rest, "?>")) {
             return (if c == '>' { 1 } else { 2 }, Some(Kind::Keyword));
+        }
+        // No text begins with it. Looking for the end of one every time would take forever.
+        if c == '\\' && rest.get(1).is_some_and(|c| self.quotes.contains(*c)) {
+            return (2, None);
         }
         if self.quotes.contains(c) && (!markup || before == Some('=')) {
             return self.string(row, i);
@@ -871,6 +976,55 @@ mod tests {
         ] {
             assert_eq!(drawn(code, "sh").trim_end(), wanted, "{code}");
         }
+    }
+
+    #[test]
+    fn a_command_goes_on_over_several_lines() {
+        for (code, wanted) in [
+            ("docker run \\\n  -v a:b \\\n  web\nls", "pppppp\n\n\npp"),
+            ("ls | \\\n  wc", "pp\n  pp"),
+            ("ls a\\\nb\nls", "pp\n\npp"),
+            ("# a \\\nls", "ccccc\npp"),
+            (
+                "if a; then\n\tif b; then\n\t\trm a\n\tfi\nfi",
+                "kk p  kkkk\n kk p  kkkk\n  pp\n kk\nkk",
+            ),
+            ("ls\t# no\nls", "pp cccc\npp"),
+            (
+                "cat <<EOF > a\nname: \"b\nls\nEOF\nls",
+                "ppp\ntttttttt\ntt\nttt\npp",
+            ),
+            ("sh <<-'END'\n\tls\n\tEND\nls", "pp    ttttt\nttt\ntttt\npp"),
+            ("cat <<<EOF\nls", "ppp\npp"),
+            ("cat <<EOF\nls", "ppp\npp"),
+            (
+                "curl -d '{\n  \"a\": 1\n}' b\nls",
+                "pppp    tt\ntttttttt\ntt\npp",
+            ),
+            ("echo \"a\nls\" b\nls", "pppp tt\nttt\npp"),
+            ("grep 'a\\' b\nls 'c'", "pppp tttt\npp ttt"),
+            ("echo \"a\nls", "pppp tt\npp"),
+            ("echo can't 'a'\nls", "pppp       ttt\npp"),
+        ] {
+            let drawn = drawn(code, "sh");
+            let lines: Vec<&str> = drawn.split('\n').map(str::trim_end).collect();
+            assert_eq!(lines.join("\n"), wanted, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_tab_stands_in_front_of_a_comment_too() {
+        assert_eq!(drawn("a: 1\t# b", "yaml"), "k  n ccc");
+    }
+
+    #[test]
+    fn many_quotes_that_are_none_take_no_time() {
+        let code = format!("'{}", "\\'".repeat(50_000));
+        let start = std::time::Instant::now();
+        for language in ["sh", "c"] {
+            assert!(color_code(&code, language).is_some());
+        }
+        assert!(start.elapsed().as_secs() < 2);
     }
 
     #[test]

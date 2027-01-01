@@ -11,6 +11,7 @@ use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSKeyedUnarchiver, NSNumber, NSString, NSUserDefaults,
 };
 
+use crate::font;
 use crate::theme::{Rgb, Theme};
 
 type Dict = NSDictionary<NSString, AnyObject>;
@@ -86,10 +87,7 @@ fn from_iterm(dict: &Dict, name: String) -> Option<Profile> {
             .flatten();
         dark.or_else(|| iterm_color(dict, key))
     };
-    let mut theme = Theme {
-        bg: color("Background Color")?,
-        ..Theme::GLAS
-    };
+    let mut theme = Theme::on(color("Background Color")?);
     theme.fg = color("Foreground Color")?;
     theme.cursor = color("Cursor Color").unwrap_or(theme.fg);
     theme.selection = color("Selection Color").unwrap_or(theme.selection);
@@ -100,7 +98,7 @@ fn from_iterm(dict: &Dict, name: String) -> Option<Profile> {
     // "Menlo-Regular 12"
     let font = string(dict, "Normal Font").and_then(|f| {
         let (name, size) = f.rsplit_once(' ')?;
-        Some((name.to_string(), size.parse().ok()?))
+        Some((usable(name.to_string()), size.parse().ok()?))
     });
     let blur_on = number(dict, "Blur").map(|b| b != 0.0);
     Some(Profile {
@@ -138,8 +136,22 @@ fn from_terminal(dict: &Dict, name: String) -> Option<Profile> {
             .ok()?;
         to_rgb(&*unarchive::<NSColor>(&data)?)
     };
-    let (bg, opacity) = color("BackgroundColor")?;
-    let mut theme = Theme { bg, ..Theme::GLAS };
+    let font = dict
+        .objectForKey(&NSString::from_str("Font"))
+        .and_then(|o| o.downcast::<NSData>().ok())
+        .and_then(|data| unarchive::<NSFont>(&data))
+        .map(|f| (usable(f.fontName().to_string()), f.pointSize()));
+    let Some((bg, opacity)) = color("BackgroundColor") else {
+        // "Basic" leaves the colors to the system. Crust has its own, and only takes the font.
+        return Some(Profile {
+            name: "Glas".into(),
+            theme: Theme::GLAS,
+            font: Some(font?),
+            opacity: None,
+            blur: None,
+        });
+    };
+    let mut theme = Theme::on(bg);
     if let Some((c, _)) = color("TextColor") {
         theme.fg = c;
     }
@@ -153,11 +165,6 @@ fn from_terminal(dict: &Dict, name: String) -> Option<Profile> {
         *slot = color(&format!("ANSI{bright}{}Color", NAMES[i % 8])).map_or(*slot, |c| c.0);
     }
 
-    let font = dict
-        .objectForKey(&NSString::from_str("Font"))
-        .and_then(|o| o.downcast::<NSData>().ok())
-        .and_then(|data| unarchive::<NSFont>(&data))
-        .map(|f| (f.fontName().to_string(), f.pointSize()));
     Some(Profile {
         name,
         theme,
@@ -166,6 +173,15 @@ fn from_terminal(dict: &Dict, name: String) -> Option<Profile> {
         // Terminal counts from 0 to 1, the window server in pixels.
         blur: number(dict, "BackgroundBlur").map(|b| b * 40.0),
     })
+}
+
+/// Nobody but Terminal has the font of its own profiles. Everywhere else macOS hands out the one of
+/// its windows instead, which is not made for a terminal.
+fn usable(font: String) -> String {
+    match font::is_private(&font) {
+        true => font::USUAL.into(),
+        false => font,
+    }
 }
 
 /// Converts to sRGB and splits off the opacity.
@@ -210,6 +226,7 @@ fn number(dict: &Dict, key: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc2_foundation::NSKeyedArchiver;
 
     fn write(name: &str, entries: &str) -> String {
         let path = std::env::temp_dir().join(format!("{}-{name}", std::process::id()));
@@ -279,5 +296,95 @@ mod tests {
         assert_eq!(from_file(&path), None);
         std::fs::remove_file(path).unwrap();
         assert_eq!(from_file("/does/not/exist.terminal"), None);
+    }
+
+    /// The way Terminal keeps a font. The program that reads it does not need to have it.
+    fn font(name: &str, size: f64) -> Retained<NSData> {
+        let at = |n: usize| format!("<dict><key>CF$UID</key><integer>{n}</integer></dict>");
+        let text = format!(
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\
+             <key>$version</key><integer>100000</integer>\
+             <key>$archiver</key><string>NSKeyedArchiver</string>\
+             <key>$top</key><dict><key>root</key>{}</dict>\
+             <key>$objects</key><array><string>$null</string>\
+             <dict><key>$class</key>{}<key>NSName</key>{}\
+             <key>NSSize</key><real>{size}</real><key>NSfFlags</key><integer>16</integer></dict>\
+             <string>{name}</string>\
+             <dict><key>$classname</key><string>NSFont</string>\
+             <key>$classes</key><array><string>NSFont</string><string>NSObject</string></array>\
+             </dict></array></dict></plist>",
+            at(1),
+            at(3),
+            at(2),
+        );
+        NSData::with_bytes(text.as_bytes())
+    }
+
+    fn paint(c: Rgb) -> Retained<NSData> {
+        let color = crate::ui::color(c, 1.0);
+        // SAFETY: A color can be archived.
+        let data = unsafe {
+            NSKeyedArchiver::archivedDataWithRootObject_requiringSecureCoding_error(&color, true)
+        };
+        data.unwrap()
+    }
+
+    fn terminal(entries: &[(&str, Retained<NSData>)]) -> Option<Profile> {
+        let keys: Vec<_> = entries.iter().map(|e| NSString::from_str(e.0)).collect();
+        let keys: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
+        let values: Vec<&AnyObject> = entries.iter().map(|e| e.1.as_ref()).collect();
+        from_terminal(&NSDictionary::from_slices(&keys, &values), "Test".into())
+    }
+
+    #[test]
+    fn a_font_only_terminal_has_becomes_menlo() {
+        let taken = |name: &str, size: f64| {
+            let ground = ("BackgroundColor", paint(Rgb(33, 39, 52)));
+            terminal(&[ground, ("Font", font(name, size))])?.font
+        };
+        let menlo = Some(("Menlo-Regular".to_string(), 12.0));
+        assert_eq!(taken("SFMonoTerminal-Regular", 12.0), menlo);
+        assert_eq!(taken("Courier", 13.0), Some(("Courier".into(), 13.0)));
+        let path = write(
+            "d.itermcolors",
+            &[
+                color("Background Color", 0.0, 0.0, 0.0),
+                color("Foreground Color", 1.0, 1.0, 1.0),
+                "<key>Normal Font</key><string>.SFNSMono-Regular 12</string>".into(),
+            ]
+            .concat(),
+        );
+        assert_eq!(from_file(&path).unwrap().font, menlo);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_profile_without_colors_still_has_a_font() {
+        let p = terminal(&[("Font", font("Monaco", 11.0))]).unwrap();
+        assert_eq!((p.name.as_str(), p.theme), ("Glas", Theme::GLAS));
+        assert_eq!(p.font, Some(("Monaco".into(), 11.0)));
+        assert_eq!((p.opacity, p.blur), (None, None));
+        assert_eq!(terminal(&[("TextColor", paint(Rgb(1, 2, 3)))]), None);
+    }
+
+    #[test]
+    fn fills_in_colors_that_suit_the_ground() {
+        let (beige, brown) = (Rgb(223, 219, 195), Rgb(77, 47, 45));
+        let light = terminal(&[("BackgroundColor", paint(beige))]).unwrap();
+        assert_eq!(light.theme, Theme::on(beige));
+        assert_eq!(light.theme.fg, Rgb(0, 0, 0));
+        let entries = [
+            ("BackgroundColor", paint(beige)),
+            ("TextColor", paint(brown)),
+            ("ANSIRedColor", paint(Rgb(200, 0, 0))),
+        ];
+        let some = terminal(&entries).unwrap().theme;
+        assert_eq!((some.fg, some.cursor), (brown, brown));
+        assert_eq!(some.ansi[1], Rgb(200, 0, 0));
+        assert_eq!(some.ansi[2..], light.theme.ansi[2..]);
+        let dark = terminal(&[("BackgroundColor", paint(Rgb(0, 0, 0)))]).unwrap();
+        let glas = Theme::GLAS;
+        assert_eq!((dark.theme.ansi, dark.theme.fg), (glas.ansi, glas.fg));
+        assert_eq!(dark.theme.cursor, glas.fg);
     }
 }

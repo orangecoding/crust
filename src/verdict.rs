@@ -23,15 +23,18 @@ impl Verdict {
         let Some(parts) = parts(command) else {
             return Verdict::Unknown;
         };
-        let judge = |part: &Part| {
-            let verdict = judge(&part.words, cluster);
-            if part.writes {
-                verdict.max(Verdict::ChangesFiles)
-            } else {
-                verdict
+        // Whoever mentions the folder of its settings may be about to change them.
+        let cluster = cluster.filter(|_| !command.contains(".kube"));
+        let verdicts = judge_all(&parts, cluster.map(String::from));
+        let worst = verdicts.iter().max().cloned().unwrap_or(Verdict::Unknown);
+        let is_other = |v: &Verdict| matches!(v, Verdict::ChangesCluster(_)) && *v != worst;
+        match worst {
+            // The name of one of them would hide the other.
+            Verdict::ChangesCluster(_) if verdicts.iter().any(is_other) => {
+                Verdict::ChangesCluster(None)
             }
-        };
-        parts.iter().map(judge).max().unwrap_or(Verdict::Unknown)
+            worst => worst,
+        }
     }
 
     pub fn only_reads(&self) -> bool {
@@ -57,12 +60,42 @@ struct Word {
     is_open: bool,
 }
 
+impl Word {
+    /// What it says, if that is known.
+    fn known(&self) -> Option<String> {
+        let is_known = !self.is_open && !self.text.is_empty();
+        is_known.then(|| self.text.clone())
+    }
+}
+
+/// What the next word of a line is.
+#[derive(Default, PartialEq)]
+enum Next {
+    #[default]
+    Argument,
+    /// Where the output goes.
+    Output,
+    /// Where the input comes from.
+    Input,
+}
+
+/// What stands behind a command.
+#[derive(Debug, Default)]
+enum End {
+    /// `&&`, so the next one only runs if this one has worked.
+    And,
+    Pipe,
+    #[default]
+    Other,
+}
+
 /// One of several commands in a line.
 #[derive(Debug, Default)]
 struct Part {
     words: Vec<Word>,
     /// Its output goes to a file.
     writes: bool,
+    end: End,
 }
 
 /// Takes a line apart like a shell. `None` if there is anything in it that runs or means more than
@@ -71,15 +104,14 @@ fn parts(line: &str) -> Option<Vec<Part>> {
     let mut parts = Vec::new();
     let mut part = Part::default();
     let mut word: Option<Word> = None;
-    // The next word is where the output goes.
-    let mut target = false;
+    let mut next_word = Next::Argument;
     let mut chars = line.trim().chars().peekable();
-    let finish = |word: &mut Option<Word>, part: &mut Part, target: &mut bool| {
+    let finish = |word: &mut Option<Word>, part: &mut Part, next: &mut Next| {
         let Some(word) = word.take() else { return };
-        if std::mem::take(target) {
-            part.writes |= word.is_open || word.text != "/dev/null";
-        } else {
-            part.words.push(word);
+        match std::mem::take(next) {
+            Next::Argument => part.words.push(word),
+            Next::Output => part.writes |= word.is_open || word.text != "/dev/null",
+            Next::Input => {}
         }
     };
     while let Some(c) = chars.next() {
@@ -100,13 +132,17 @@ fn parts(line: &str) -> Option<Vec<Part>> {
                     match chars.next()? {
                         '"' => break,
                         '`' | '!' => return None,
-                        '\\' => word.text.push(chars.next()?),
+                        '\\' => word.text.extend(escaped(&mut chars)?),
                         '$' => variable(&mut chars, word)?,
                         c => word.text.push(c),
                     }
                 }
             }
-            '\\' => word.get_or_insert_default().text.push(chars.next()?),
+            '\\' => {
+                if let Some(c) = escaped(&mut chars)? {
+                    word.get_or_insert_default().text.push(c);
+                }
+            }
             '$' => variable(&mut chars, word.get_or_insert_default())?,
             // The shell runs these itself, or replaces them.
             '`' | '(' | ')' | '\n' => return None,
@@ -123,14 +159,14 @@ fn parts(line: &str) -> Option<Vec<Part>> {
                 word.text.push(c);
                 word.is_open = true;
             }
-            ' ' | '\t' => finish(&mut word, &mut part, &mut target),
+            ' ' | '\t' => finish(&mut word, &mut part, &mut next_word),
             '>' => {
                 // The number of an output, not an argument.
                 let number = |w: &Word| w.text.chars().all(|c| c.is_ascii_digit());
                 if word.as_ref().is_some_and(number) {
                     word = None;
                 }
-                finish(&mut word, &mut part, &mut target);
+                finish(&mut word, &mut part, &mut next_word);
                 if next == Some('>') {
                     chars.next();
                 }
@@ -144,17 +180,18 @@ fn parts(line: &str) -> Option<Vec<Part>> {
                         part.writes |= !matches!(to.as_str(), "1" | "2" | "-");
                     }
                     Some('(' | '!' | '|') => return None,
-                    _ => target = true,
+                    _ => next_word = Next::Output,
                 }
             }
             '<' => {
-                finish(&mut word, &mut part, &mut target);
+                finish(&mut word, &mut part, &mut next_word);
                 if matches!(next, Some('<' | '(' | '&' | '>')) {
                     return None;
                 }
+                next_word = Next::Input;
             }
             ';' | '|' | '&' => {
-                finish(&mut word, &mut part, &mut target);
+                finish(&mut word, &mut part, &mut next_word);
                 if c == '&' && next == Some('>') {
                     // `&> file`
                     continue;
@@ -162,23 +199,34 @@ fn parts(line: &str) -> Option<Vec<Part>> {
                 if c != ';' && (next == Some(c) || c == '|' && next == Some('&')) {
                     chars.next();
                 }
-                if target || part.words.is_empty() {
+                if next_word != Next::Argument || part.words.is_empty() {
                     return None;
                 }
+                part.end = match (c, next) {
+                    ('&', Some('&')) => End::And,
+                    ('|', Some('|')) => End::Other,
+                    ('|', _) => End::Pipe,
+                    _ => End::Other,
+                };
                 parts.push(std::mem::take(&mut part));
             }
             c if c.is_control() => return None,
             c => word.get_or_insert_default().text.push(c),
         }
     }
-    finish(&mut word, &mut part, &mut target);
-    if target {
+    finish(&mut word, &mut part, &mut next_word);
+    if next_word != Next::Argument {
         return None;
     }
     if !part.words.is_empty() || part.writes {
         parts.push(part);
     }
     Some(parts)
+}
+
+/// Behind a backslash. At the end of a line it only says that the command goes on.
+fn escaped(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Option<char>> {
+    chars.next().map(|c| Some(c).filter(|c| *c != '\n'))
 }
 
 /// Behind a dollar sign.
@@ -193,7 +241,8 @@ fn variable(chars: &mut std::iter::Peekable<std::str::Chars>, word: &mut Word) -
                 return None;
             }
         }
-        Some(c) if is_name(c) || "?$!#*@-".contains(*c) => {
+        // The last three are from zsh, which splits `$=a` into words.
+        Some(c) if is_name(c) || "?$!#*@-=~^".contains(*c) => {
             chars.next();
             while chars.next_if(is_name).is_some() {}
         }
@@ -208,9 +257,7 @@ fn variable(chars: &mut std::iter::Peekable<std::str::Chars>, word: &mut Word) -
 }
 
 /// These only read, whatever their arguments are.
-const READERS: [&str; 73] = [
-    "[",
-    "arch",
+const READERS: [&str; 66] = [
     "basename",
     "cat",
     "cd",
@@ -234,19 +281,16 @@ const READERS: [&str; 73] = [
     "grep",
     "groups",
     "head",
-    "history",
     "host",
     "id",
     "iostat",
     "join",
-    "jobs",
     "jq",
     "last",
     "ls",
     "lsblk",
     "lscpu",
     "lsof",
-    "man",
     "md5",
     "md5sum",
     "mdfind",
@@ -258,7 +302,6 @@ const READERS: [&str; 73] = [
     "pgrep",
     "ping",
     "printenv",
-    "printf",
     "ps",
     "pwd",
     "readlink",
@@ -274,7 +317,6 @@ const READERS: [&str; 73] = [
     "sw_vers",
     "tac",
     "tail",
-    "test",
     "tr",
     "true",
     "uname",
@@ -283,9 +325,7 @@ const READERS: [&str; 73] = [
     "wc",
     "whoami",
 ];
-const MORE_READERS: [&str; 8] = [
-    "less", "more", "type", "vmstat", "w", "whence", "which", "who",
-];
+const MORE_READERS: [&str; 6] = ["type", "vmstat", "w", "whence", "which", "who"];
 
 /// Whatever their arguments are.
 const WRITERS: [&str; 30] = [
@@ -294,6 +334,11 @@ const WRITERS: [&str; 30] = [
     "touch", "truncate", "unzip", "vi", "vim", "nvim", "xattr", "zip",
 ];
 const DELETERS: [&str; 6] = ["rm", "rmdir", "shred", "srm", "trash", "unlink"];
+
+/// Options of arch in front of a command.
+const PROCESSORS: [&str; 7] = [
+    "-32", "-64", "-arm64", "-arm64e", "-i386", "-x86_64", "-x86_64h",
+];
 
 /// Settings in front of a command that do not make another program run.
 const SETTINGS: [&str; 9] = [
@@ -308,17 +353,59 @@ const SETTINGS: [&str; 9] = [
     "TZ",
 ];
 
-fn judge(words: &[Word], cluster: Option<&str>) -> Verdict {
+/// Nobody knows what these do, but they do not send kubectl to another cluster.
+const STAYS: [&str; 5] = ["curl", "docker", "git", "helm", "podman"];
+
+/// What each command of a line does. Any of them may send the ones behind it to another cluster.
+fn judge_all(parts: &[Part], cluster: Option<String>) -> Vec<Verdict> {
+    // Where the current one goes, and where the ones behind it will go.
+    let (mut here, mut next, mut has_moved) = (cluster.clone(), cluster, false);
+    let judge = |part: &Part| {
+        let mut after = here.clone();
+        let verdict = judge(&part.words, &mut after);
+        let program = part.words.first().map_or("", |w| w.text.as_str());
+        if verdict == Verdict::Unknown && !STAYS.contains(&program) || program == "make" {
+            after = None;
+        }
+        if after != here {
+            // Only `&&` makes sure that this one has worked before the next one runs.
+            next = after.filter(|_| matches!(part.end, End::And));
+            has_moved = true;
+        }
+        match part.end {
+            // The commands of a pipe run at the same time.
+            End::Pipe => {}
+            End::And => here = next.clone(),
+            End::Other => {
+                next = next.take().filter(|_| !has_moved);
+                here = next.clone();
+            }
+        }
+        if part.writes {
+            verdict.max(Verdict::ChangesFiles)
+        } else {
+            verdict
+        }
+    };
+    parts.iter().map(judge).collect()
+}
+
+/// `cluster` is where kubectl goes, and afterwards where the next one goes.
+fn judge(words: &[Word], cluster: &mut Option<String>) -> Verdict {
     use Verdict::*;
     let is_setting = |w: &&Word| {
         let name = w.text.split_once('=').map(|(name, _)| name);
         name.is_some_and(|n| SETTINGS.contains(&n))
     };
     let settings = words.iter().take_while(is_setting).count();
-    let words = &words[settings..];
+    let (settings, words) = words.split_at(settings);
     let Some((program, arguments)) = words.split_first() else {
         return Unknown;
     };
+    if settings.iter().any(|w| w.text.starts_with("KUBECONFIG=")) {
+        // Only for this command, and the name of the file says nothing about the cluster.
+        return judge(words, &mut None);
+    }
     if program.is_open {
         return Unknown;
     }
@@ -335,26 +422,46 @@ fn judge(words: &[Word], cluster: Option<&str>) -> Verdict {
     if name.contains('/') {
         return Unknown;
     }
-    if ["sudo", "time", "nohup"].contains(&name) {
-        // With options of their own nobody knows where the command begins.
-        let plain = arguments.first().is_some_and(|a| !a.text.starts_with('-'));
-        return if plain {
-            judge(arguments, cluster)
-        } else {
-            Unknown
+    if name == "arch" && arguments.is_empty() {
+        return Reads;
+    }
+    if ["arch", "nohup", "sudo", "time"].contains(&name) {
+        let is_processor = |a: &&Word| name == "arch" && PROCESSORS.contains(&&*a.text);
+        let own = arguments.iter().take_while(is_processor).count();
+        let command = &arguments[own..];
+        // With other options nobody knows where the command begins.
+        let plain = command.first().is_some_and(|a| !a.text.starts_with('-'));
+        return match name {
+            _ if !plain => Unknown,
+            // It keeps the output in nohup.out.
+            "nohup" => judge(command, cluster).max(ChangesFiles),
+            // Root has settings of its own.
+            "sudo" => judge(command, &mut None),
+            _ => judge(command, cluster),
         };
     }
     if DELETERS.contains(&name) {
         return DeletesFiles;
     }
     if WRITERS.contains(&name) {
-        return match (name, arguments) {
-            ("cargo", [a, ..]) if ["tree", "metadata", "--version"].contains(&&*a.text) => Reads,
-            ("tar", [a, ..]) if ["tf", "tzf", "tvf", "-tf", "-tzf", "-tvf"].contains(&&*a.text) => {
-                Reads
+        let first = arguments.first().map_or("", |a| a.text.as_str());
+        let rest = arguments.get(1..).unwrap_or_default();
+        let reads = match (name, first) {
+            ("cargo", "--version") => true,
+            // Otherwise it writes Cargo.lock if that is missing or does not fit any more.
+            ("cargo", "tree" | "metadata") => rest
+                .iter()
+                .any(|a| ["--locked", "--frozen", "--no-deps"].contains(&&*a.text)),
+            // Behind the archive there can be options that run programs.
+            ("tar", "tf" | "tzf" | "tvf" | "-tf" | "-tzf" | "-tvf") => {
+                let harmless = ["-C", "-j", "-J", "-v", "-z"];
+                let is_harmless =
+                    |a: &Word| !a.text.starts_with('-') || harmless.contains(&&*a.text);
+                rest.iter().skip(1).all(|a| !a.is_open && is_harmless(a))
             }
-            _ => ChangesFiles,
+            _ => return ChangesFiles,
         };
+        return if reads { Reads } else { Unknown };
     }
     if READERS.contains(&name) || MORE_READERS.contains(&name) {
         return Reads;
@@ -362,16 +469,48 @@ fn judge(words: &[Word], cluster: Option<&str>) -> Verdict {
     if kube::PROGRAMS.contains(&name) {
         return judge_kubectl(arguments, cluster);
     }
-    // From here on an unknown argument can be a dangerous one.
-    if arguments.iter().any(|a| a.is_open) {
+    if ["[", "printf", "test"].contains(&name) {
+        // zsh calculates with what it gets, and runs the command in `a[$(rm b)]` for that. The
+        // pattern of printf is only a text.
+        let pattern = usize::from(name == "printf").min(arguments.len());
+        let sets = name == "printf" && arguments.iter().any(|a| a.text.starts_with("-v"));
+        let runs = |a: &Word| a.text.contains(['[', '`']);
+        let may_run = arguments[pattern..].iter().any(runs);
+        return if sets || may_run { Unknown } else { Reads };
+    }
+    // From here on an unknown argument can be a dangerous one. But with a slash behind it, it is a
+    // folder, and these two are made for files.
+    let is_file = |a: &Word| ["less", "more"].contains(&name) && a.text.starts_with('/');
+    if arguments.iter().any(|a| a.is_open && !is_file(a)) {
         return Unknown;
     }
     let args: Vec<&str> = arguments.iter().map(|a| a.text.as_str()).collect();
     let has = |bad: &[&str]| args.iter().any(|a| bad.iter().any(|b| a.starts_with(b)));
     let first = args.first().copied().unwrap_or_default();
-    let operands = args.iter().filter(|a| !a.starts_with('-')).count();
+    let operands = args.iter().filter(|a| !a.starts_with('-') || **a == "-");
+    let operands = operands.count();
     let reads = match name {
         "git" => return judge_git(&args),
+        "kubectx" => {
+            if let [context] = args[..]
+                && !context.starts_with('-')
+                && !context.contains('=')
+            {
+                *cluster = Some(context.into());
+                return ChangesFiles;
+            }
+            args == ["-c"]
+        }
+        "history" => args.iter().all(|a| a.parse::<i32>().is_ok()),
+        "jobs" => args
+            .iter()
+            .all(|a| a.starts_with('%') || has_only(a, "dlnprs")),
+        "less" | "more" => args.iter().all(|a| only_shows(a)),
+        "man" => {
+            let known = ["-a", "-f", "-k", "-w"];
+            args.iter()
+                .all(|a| !a.starts_with('-') || known.contains(a))
+        }
         "find" => {
             if has(&["-delete"]) {
                 return DeletesFiles;
@@ -386,15 +525,32 @@ fn judge(words: &[Word], cluster: Option<&str>) -> Verdict {
         "uniq" => operands <= 1,
         "rg" => !has(&["--pre", "--hostname-bin"]),
         "tree" => !has(&["-o", "-R"]) && !args.iter().any(|a| has_letter(a, 'o')),
-        "file" => !has(&["-C", "--c"]),
+        "file" => !has(&["--c"]) && !args.iter().any(|a| has_letter(a, 'C')),
         "date" => args.iter().all(|a| a.starts_with('+') || *a == "-u"),
-        "hostname" | "env" | "top" | "htop" | "ifconfig" => operands == 0 && !has(&["-S", "-F"]),
+        "env" => args.iter().all(|a| ["-0", "--null", "-i"].contains(a)),
+        "hostname" => {
+            let long = ["--all-ip-addresses", "--fqdn", "--ip-address", "--short"];
+            args.iter()
+                .all(|a| has_only(a, "AIdfis") || long.contains(a))
+        }
+        "top" | "htop" | "ifconfig" => operands == 0,
         "dmesg" => args.iter().all(|a| ["-T", "-H", "-w", "-x"].contains(a)),
-        "ss" => !has(&["-K", "--kill"]) && !args.iter().any(|a| has_letter(a, 'K')),
+        // It can end connections, and write to a file.
+        "ss" => {
+            let bad = |a: &&str| has_letter(a, 'K') || has_letter(a, 'D');
+            !has(&["--k", "--di"]) && !args.iter().any(bad)
+        }
         "ip" => {
             let words: Vec<_> = args.iter().filter(|a| !a.starts_with('-')).collect();
             let shows = |w: &&&str| ["show", "list", "ls", "get"].contains(&**w);
-            words.len() == 1 || words.get(1).is_some_and(shows)
+            // Others run what is in a file, or have a value that could look like the command.
+            let alone = [
+                "-4", "-6", "-a", "-br", "-brief", "-c", "-color", "-d", "-details", "-h",
+                "-human", "-j", "-json", "-o", "-oneline", "-p", "-pretty", "-r", "-resolve", "-s",
+                "-stats",
+            ];
+            let mut own = args.iter().filter(|a| a.starts_with('-'));
+            (words.len() == 1 || words.get(1).is_some_and(shows)) && own.all(|a| alone.contains(a))
         }
         "curl" => is_harmless_curl(&args),
         "systemctl" => {
@@ -407,10 +563,27 @@ fn judge(words: &[Word], cluster: Option<&str>) -> Verdict {
                 "is-enabled",
                 "is-failed",
             ];
-            command.is_none_or(|c| reads.contains(c) || c.starts_with("list-"))
+            // The value of any other option could look like the command.
+            let alone = [
+                "--all",
+                "--failed",
+                "--full",
+                "--no-legend",
+                "--no-pager",
+                "--plain",
+                "--quiet",
+                "--system",
+                "--user",
+                "-a",
+                "-l",
+                "-q",
+            ];
+            let mut own = args.iter().take_while(|a| a.starts_with('-'));
+            own.all(|a| a.contains('=') || alone.contains(a))
+                && command.is_none_or(|c| reads.contains(c) || c.starts_with("list-"))
         }
         "journalctl" => !has(&[
-            "--vac", "--rot", "--flu", "--set", "--upd", "--sy", "--rel", "--sm", "--cu",
+            "--vac", "--rot", "--fl", "--se", "--up", "--sy", "--rel", "--sm", "--cu",
         ]),
         "docker" | "podman" => is_harmless_docker(&args),
         "helm" => [
@@ -430,7 +603,9 @@ fn judge(words: &[Word], cluster: Option<&str>) -> Verdict {
         ]
         .contains(&first),
         "node" | "python" | "python3" | "ruby" | "java" | "go" | "rustc" | "php" => {
-            args.len() == 1 && ["-v", "-V", "--version", "-version", "version"].contains(&first)
+            // To the others this is the name of a program to run.
+            args == ["version"] && name == "go"
+                || args.len() == 1 && ["-v", "-V", "--version", "-version"].contains(&first)
         }
         "brew" => [
             "list",
@@ -444,7 +619,30 @@ fn judge(words: &[Word], cluster: Option<&str>) -> Verdict {
         ]
         .contains(&first),
         "aws" => {
-            let words: Vec<_> = args.iter().filter(|a| !a.starts_with('-')).collect();
+            // The value of an option can look like an action.
+            let with_value = [
+                "--profile",
+                "--region",
+                "--output",
+                "--query",
+                "--endpoint-url",
+            ];
+            let alone = [
+                "--no-cli-pager",
+                "--no-paginate",
+                "--no-sign-request",
+                "--debug",
+            ];
+            let (mut words, mut rest) = (Vec::new(), args.iter());
+            while let Some(a) = rest.next().filter(|_| words.len() < 2) {
+                if with_value.contains(a) {
+                    rest.next();
+                } else if !a.starts_with('-') {
+                    words.push(a);
+                } else if !a.contains('=') && !alone.contains(a) {
+                    return Unknown;
+                }
+            }
             match words[..] {
                 [_, action, ..]
                     if action.starts_with("describe-") || action.starts_with("list-") =>
@@ -461,7 +659,9 @@ fn judge(words: &[Word], cluster: Option<&str>) -> Verdict {
             }
         }
         "terraform" | "tofu" => {
-            ["show", "output", "version", "validate", "providers"].contains(&first)
+            ["show", "output", "version", "validate"].contains(&first)
+                || args == ["providers"]
+                || args.starts_with(&["providers", "schema"])
                 || first == "state" && args.get(1).is_some_and(|a| ["list", "show"].contains(a))
         }
         _ => false,
@@ -481,8 +681,37 @@ fn has_letter(argument: &str, letter: char) -> bool {
     letters.is_some_and(|l| l.contains(letter))
 }
 
-fn judge_kubectl(arguments: &[Word], cluster: Option<&str>) -> Verdict {
-    let mut context = cluster.map(String::from);
+/// Whether an argument consists of these short options and nothing else.
+fn has_only(argument: &str, letters: &str) -> bool {
+    let own = argument.strip_prefix('-').filter(|a| !a.is_empty());
+    own.is_some_and(|l| l.chars().all(|c| letters.contains(c)))
+}
+
+/// Whether an argument of less only says how to show a file, or where. Others write to a file, and
+/// a plus sign can begin with any command, which includes `!`.
+fn only_shows(argument: &str) -> bool {
+    match argument.strip_prefix('+') {
+        Some("F" | "G") => true,
+        Some(place) => {
+            let is_search = place.starts_with('/') && !place.contains(char::is_control);
+            is_search || place.chars().all(|c| c.is_ascii_digit())
+        }
+        None => {
+            let options = "BEFGIJKLMNQRSUVWXacdefgimnqrsuw";
+            !argument.starts_with('-') || argument == "-" || has_only(argument, options)
+        }
+    }
+}
+
+/// Options of kubectl in front of the command that have no value.
+const ALONE: [&str; 3] = ["-h", "--help", "--insecure-skip-tls-verify"];
+
+fn judge_kubectl(arguments: &[Word], cluster: &mut Option<String>) -> Verdict {
+    // What the command says about the place, as opposed to what the shell and the files say.
+    let mut context = None;
+    let (mut has_file, mut is_elsewhere) = (false, false);
+    // It may say anything, or puts the answer into files.
+    let mut is_unsure = false;
     let mut commands = Vec::new();
     let mut words = arguments.iter();
     while let Some(word) = words.next() {
@@ -492,39 +721,68 @@ fn judge_kubectl(arguments: &[Word], cluster: Option<&str>) -> Verdict {
         };
         if option == "--" {
             break;
-        } else if option == "--context" {
-            context = value
-                .or_else(|| words.next().map(|w| &*w.text))
-                .map(String::from);
-        } else if kube::WITH_VALUE.contains(&option) {
-            if value.is_none() {
-                words.next();
+        }
+        has_file |= option == "--kubeconfig";
+        // `-s` can have its value right behind it.
+        is_elsewhere |= ["--cluster", "--server"].contains(&option) || option.starts_with("-s");
+        if kube::WITH_VALUE.contains(&option) {
+            let value = match value {
+                Some(value) => Some(Word {
+                    text: value.into(),
+                    is_open: word.is_open,
+                }),
+                None => words.next().cloned(),
+            };
+            if option == "--context" {
+                context = Some(value.and_then(|w| w.known()));
             }
         } else if option.starts_with('-') || word.is_open && commands.is_empty() {
-            // Puts the answer into files.
-            if word.is_open || ["--output-directory", "--profile"].contains(&option) {
-                return Verdict::ChangesCluster(context);
-            }
+            is_elsewhere |= word.is_open && commands.is_empty();
+            is_unsure |= word.is_open || ["--output-directory", "--profile"].contains(&option);
+            // In front of the command, the next word can be the value of an option like `-l`. Some
+            // commands are two words.
+            let is_half = |w: &&Word| ["auth", "config", "rollout"].contains(&&*w.text);
+            let length = 1 + usize::from(commands.first().is_some_and(is_half));
+            is_unsure |= commands.len() < length && value.is_none() && !ALONE.contains(&option);
         } else {
-            commands.push(word.text.as_str());
+            commands.push(word);
         }
     }
-    let first = commands.first().copied().unwrap_or("help");
-    let second = commands.get(1).copied().unwrap_or_default();
+    let place = match context {
+        _ if is_elsewhere => None,
+        Some(name) => name,
+        None => cluster.clone().filter(|_| !has_file),
+    };
+    let first = commands.first().map_or("help", |w| &w.text);
+    let second = commands.get(1).map_or("", |w| &w.text);
     let reads = match first {
         "get" | "describe" | "logs" | "top" | "version" | "api-resources" | "api-versions"
         | "explain" | "events" | "wait" | "help" | "cluster-info" | "status" | "whoami"
         | "projects" => true,
         "rollout" => ["status", "history"].contains(&second),
         "auth" => ["can-i", "whoami"].contains(&second),
-        "config" => ["view", "current-context", "get-contexts", "get-clusters"].contains(&second),
+        "config" => {
+            ["view", "current-context"].contains(&second)
+                || ["get-contexts", "get-clusters", "get-users"].contains(&second)
+        }
+        "project" => commands.len() == 1,
         _ => false,
     };
-    if reads {
-        Verdict::Reads
-    } else {
-        Verdict::ChangesCluster(context)
+    if reads && !is_unsure {
+        return Verdict::Reads;
     }
+    if !["config", "ctx", "login", "logout", "project"].contains(&first) {
+        return Verdict::ChangesCluster(place);
+    }
+    // These change the file that says where the next one goes.
+    match second {
+        "use-context" | "use" if !has_file => {
+            *cluster = commands.get(2).and_then(|w| w.known());
+        }
+        "set-context" if !is_elsewhere => {}
+        _ => *cluster = None,
+    }
+    Verdict::ChangesFiles
 }
 
 fn judge_git(args: &[&str]) -> Verdict {
@@ -544,8 +802,28 @@ fn judge_git(args: &[&str]) -> Verdict {
         return Unknown;
     }
     let has = |bad: &[&str]| args.iter().any(|a| bad.iter().any(|b| a.starts_with(b)));
+    let runs = match *command {
+        // Shows the files in a program. Behind the other two letters comes a pattern or a file.
+        "grep" => args.iter().any(|a| {
+            let letters = a.split(['e', 'f']).next().unwrap_or_default();
+            has_letter(letters, 'O')
+        }),
+        "ls-remote" => args.iter().any(|a| {
+            let long = [
+                "--branches",
+                "--exit-code",
+                "--get-url",
+                "--heads",
+                "--quiet",
+            ];
+            let more = ["--refs", "--symref", "--tags"];
+            let is_known = has_only(a, "bhqt") || long.contains(a) || more.contains(a);
+            a.starts_with('-') && !is_known && !a.starts_with("--sort=")
+        }),
+        _ => false,
+    };
     // They write to a file or run other programs. Git also takes the beginning of an option.
-    if has(&["--ou", "--ext", "--textc", "--op", "--up", "--rec", "--exe"]) {
+    if runs || has(&["--ou", "--ext", "--textc", "--op", "--up", "--rec", "--exe"]) {
         return Unknown;
     }
     let first = args.first().copied().unwrap_or_default();
@@ -554,8 +832,7 @@ fn judge_git(args: &[&str]) -> Verdict {
         "status" | "log" | "diff" | "show" | "blame" | "shortlog" | "describe" | "rev-parse"
         | "rev-list" | "ls-files" | "ls-tree" | "ls-remote" | "cat-file" | "merge-base"
         | "name-rev" | "show-ref" | "count-objects" | "whatchanged" | "version" | "--version"
-        | "help" => true,
-        "grep" => !has(&["-O"]),
+        | "help" | "grep" => true,
         "reflog" => args.is_empty() || first == "show" || first.starts_with('-'),
         "branch" => {
             let shows = [
@@ -573,11 +850,22 @@ fn judge_git(args: &[&str]) -> Verdict {
             only(&shows) || asks.contains(&first) && !has(&["-d", "-D", "-m", "-M", "-f", "--d"])
         }
         "tag" => args.is_empty() || ["-l", "--list", "-n", "--contains"].contains(&first),
-        "remote" => args.is_empty() || ["-v", "show", "get-url"].contains(&first),
+        "remote" => {
+            let command = args.iter().find(|a| !["-v", "--verbose"].contains(a));
+            command.is_none_or(|c| ["show", "get-url"].contains(c))
+        }
         "stash" => ["list", "show"].contains(&first),
         "config" => ["--get", "--get-all", "--list", "-l", "get", "list"].contains(&first),
         "worktree" | "submodule" => ["list", "status"].contains(&first),
-        "clean" if has(&["-n", "--dry"]) => true,
+        // Behind other options there can be a value that only looks like one of these.
+        "clean"
+            if args
+                .iter()
+                .all(|a| !a.starts_with('-') || *a == "--dry-run" || has_only(a, "dfnqxX"))
+                && args.iter().any(|a| *a == "--dry-run" || has_letter(a, 'n')) =>
+        {
+            true
+        }
         "clean" | "rm" => return DeletesFiles,
         _ => false,
     };
@@ -660,18 +948,27 @@ fn is_harmless_awk(args: &[&str]) -> bool {
         return false;
     };
     let bad = ["system", "getline", "close", "@", "ENVIRON"];
-    if bad.iter().any(|b| script.contains(b)) || script.replace("||", "").contains('|') {
-        return false;
-    }
-    // Outside of the braces it compares, inside it may lead to a file.
-    let mut depth = 0;
-    script.chars().all(|c| {
-        match c {
-            '{' => depth += 1,
-            '}' => depth -= 1,
-            _ => {}
-        }
-        c != '>' || depth == 0
+    !bad.iter().any(|b| script.contains(b))
+        && !script.replace("||", "").contains('|')
+        && !prints_to_file(script)
+}
+
+/// A `>` leads to a file if it belongs to a `print` in front of it, otherwise it compares.
+fn prints_to_file(script: &str) -> bool {
+    let script = script.replace("\\\\", "").replace("\\\"", "");
+    // Without patterns and comments every second piece between the quotes is a text.
+    let script = match script.contains(['/', '#']) {
+        true => script,
+        false => script.split('"').step_by(2).collect(),
+    };
+    script.match_indices('>').any(|(at, _)| {
+        let Some(from) = script[..at].rfind("print") else {
+            return false;
+        };
+        // One of these ends the `print`, but not in the middle of a text or a pattern.
+        let between = &script[from..at];
+        let is_over = between.contains([';', '}']) && !between.contains(['"', '/']);
+        !is_over || script.contains('#')
     })
 }
 
@@ -680,9 +977,12 @@ fn is_harmless_curl(args: &[&str]) -> bool {
     while let Some(a) = rest.next() {
         let letters = a.strip_prefix('-').filter(|a| !a.starts_with('-'));
         if ["-H", "-m", "--max-time", "--connect-timeout", "-A"].contains(a) {
-            rest.next();
+            // With this sign it sends what is in a file.
+            if rest.next().is_some_and(|value| value.starts_with('@')) {
+                return false;
+            }
         } else if letters.is_some_and(|l| l.chars().all(|c| "sSiIvLkfg46".contains(c)))
-            || !a.starts_with('-')
+            || !a.starts_with('-') && is_web(a)
         {
             continue;
         } else if ![
@@ -699,6 +999,14 @@ fn is_harmless_curl(args: &[&str]) -> bool {
         }
     }
     true
+}
+
+/// With other schemes curl can send commands to all kinds of servers. Without one it takes http.
+fn is_web(address: &str) -> bool {
+    let start = address.split('/').next().unwrap_or_default();
+    let start = start.to_ascii_lowercase();
+    // curl itself makes several addresses out of brackets.
+    ["http:", "https:"].contains(&&*start) || !start.ends_with(':') && !start.contains(['{', '['])
 }
 
 fn is_harmless_docker(args: &[&str]) -> bool {
@@ -742,6 +1050,12 @@ mod tests {
             "git branch --contains c92a509",
             "git stash list",
             "git clean -nd",
+            "git clean -fdn build",
+            "git clean --dry-run",
+            "ip -4 -br addr show",
+            "systemctl --user --no-pager status nginx",
+            "systemctl --type=service list-units",
+            "kubectl rollout status deployment/web -l a=b",
             "lsof -iTCP:8080 -sTCP:LISTEN",
             "find . -name '*.rs' -newer Cargo.toml | xargs grep -n TODO",
             "find . -type f 2>/dev/null | wc -l",
@@ -761,6 +1075,53 @@ mod tests {
             "kubectl rollout history deployment/web",
             "tar tzf a.tgz",
             "node --version",
+            "arch",
+            "arch -arm64 sw_vers",
+            "history",
+            "history 20 | grep ssh",
+            "jobs -l",
+            "less +F app.log",
+            "less +G -SR app.log",
+            "less +/error app.log",
+            "less $HOME/.zshrc",
+            "ps aux | less -S",
+            "man 5 crontab",
+            "printf '[%s]\\n' a \"$HOME\"",
+            "[ -f a ] && test -n \"$HOME\"",
+            "time ls",
+            "sort < names.txt",
+            "wc -l <names.txt",
+            "find . \\\n  -name '*.rs'",
+            "git remote -v",
+            "git remote -v show origin",
+            "git grep -n -e TODO",
+            "git grep -eTODO",
+            "git ls-remote --heads --sort=-version:refname origin",
+            "awk 'NR == 1 {print} $3 > 100 {print $1}' a",
+            "awk '/error/ {print $1} $3 > 5 {print}' a",
+            "awk '{n += $1} END {if (n > 5) print \"more > than\", n}' a",
+            "awk '{print \"}\" $1; if ($3 > 5) print \"b\"}' a",
+            "sort a | uniq -",
+            "tar -tf a.tgz -C /tmp src",
+            "curl -s https://example.com/a.tgz | tar -tzf -",
+            "env",
+            "hostname -f",
+            "file -b a.out",
+            "go version",
+            "terraform providers",
+            "journalctl --follow -u nginx",
+            "ss -tlnp",
+            "ip -br a",
+            "ip addr show eth0",
+            "curl -s localhost:3000/health",
+            "curl https://example.com/?next=ftp://a",
+            "cargo tree --locked",
+            "cargo metadata --no-deps",
+            "brew outdated",
+            "kubectl config get-contexts",
+            "kubectl --context $PROD get pods",
+            "kubectx -c",
+            "oc project",
         ] {
             assert_eq!(text(command), "only reads", "{command}");
         }
@@ -771,9 +1132,27 @@ mod tests {
         for (command, wanted) in [
             ("rm -rf target", "deletes files"),
             ("git clean -fd", "deletes files"),
+            ("git clean -fd -e -n", "deletes files"),
+            ("git clean -f -n --no-dry-run", "deletes files"),
+            ("git clean -fd -- -n .", "deletes files"),
+            (
+                "kubectl rollout -l status undo deployment",
+                "changes eu-prod",
+            ),
+            (
+                "kubectl rollout --selector status restart deployment",
+                "changes eu-prod",
+            ),
+            ("kubectl auth -f whoami reconcile", "changes eu-prod"),
+            (
+                "kubectl config --token view delete-context x",
+                "changes files",
+            ),
             ("find . -name '*.log' -delete", "deletes files"),
             ("ls | xargs rm", "deletes files"),
             ("cd /tmp && rm a", "deletes files"),
+            ("kubectl -l get delete pods", "changes eu-prod"),
+            ("kubectl --token get delete pod x", "changes eu-prod"),
             ("git stash", "changes files"),
             ("git commit -am \"wip\"", "changes files"),
             ("git branch new", "changes files"),
@@ -802,6 +1181,24 @@ mod tests {
             ),
             ("kubectl exec -it web -- ls", "changes eu-prod"),
             ("oc scale --replicas=0 dc/web", "changes eu-prod"),
+            ("arch -x86_64 rm -rf build", "deletes files"),
+            ("arch -arm64 brew install ffmpeg", "changes files"),
+            ("</bin/cat rm -rf build", "deletes files"),
+            ("sudo < a rm -rf build", "deletes files"),
+            ("TZ=UTC <a rm -rf build", "deletes files"),
+            ("find . \\\n-delete", "deletes files"),
+            ("nohup ls", "changes files"),
+            ("sort a | uniq - b", "changes files"),
+            ("sort names.txt \\\n-o names.txt", "changes files"),
+            ("git remote -v remove origin", "changes files"),
+            ("git remote -v update", "changes files"),
+            ("kubectl config use-context prod", "changes files"),
+            (
+                "kubectl config set-context --current -n shop",
+                "changes files",
+            ),
+            ("kubectx prod", "changes files"),
+            ("oc login https://prod:6443", "changes files"),
         ] {
             assert_eq!(text(command), wanted, "{command}");
         }
@@ -822,6 +1219,9 @@ mod tests {
             "cat <(rm a)",
             "$EDITOR a",
             "find . $OPTIONS",
+            "find . $=OPTIONS",
+            "aws ec2 --profile list-x terminate-instances",
+            "aws ec2 --unknown list-x terminate-instances",
             "find . -exec rm {} \\;",
             "find . -{delete,print}",
             "xargs sh -c",
@@ -852,9 +1252,166 @@ mod tests {
             "aws ec2 terminate-instances --instance-ids i-1",
             "ssh web1 reboot",
             "kill 123",
+            "arch -arm64",
+            "arch -e PAGER=./a man ls",
+            "history -c",
+            "history -d 512",
+            "history -w",
+            "jobs -x rm a",
+            "less -O file a",
+            "less $OPTIONS a",
+            "ls | less -oout",
+            "less '+!rm a' b",
+            "more '+!rm a' b",
+            "less \"+/a\n!rm a\" b",
+            "man -P 'rm a' ls",
+            "printf %d 'path[$(rm a)]'",
+            "printf '%*d' 'path[`rm a`]' 1",
+            "printf -v PATH a",
+            "[ -v 'path[$(rm a)]' ]",
+            "test -t 'path[$(rm a)]'",
+            "sudo man -P 'rm a' ls",
+            "time less -O file a",
+            "ls | xargs man -P 'rm a'",
+            "ls | xargs arch -arm64 rm",
+            "ls | xargs less",
+            "<a",
+            "ls <",
+            "git grep -nO'rm a' b",
+            "git grep -O b",
+            "git ls-remote --u='rm a' .",
+            "awk '/}/ {print > \"out\"}' a",
+            "awk '{print \"}\" > \"out\"}' a",
+            "awk '{print \"a\\\"}\" > \"out\"}' a",
+            "awk '{print $1,\n$2 > \"out\"}' a",
+            "awk '{print $1, # print }\n$2 > \"out\"}' a",
+            "awk '/\"/ {print > \"out\"} /\"/' a",
+            "tar -tf a.tgz --use-compress-program 'rm a'",
+            "tar tf a.tgz -I 'rm a'",
+            "env -vS'rm a'",
+            "env --split-string='rm a'",
+            "file -bC -m magic",
+            "python3 version",
+            "terraform providers lock",
+            "terraform providers mirror out",
+            "journalctl --fl",
+            "hostname --file=a",
+            "hostname -F a",
+            "ip -b a",
+            "ip -n show link delete eth0",
+            "ip -f inet -n show link delete eth0",
+            "systemctl -o cat restart nginx",
+            "systemctl -t status stop nginx",
+            "systemctl -p show restart x",
+            "ip -batch a",
+            "ss --kil dst 10.0.0.1",
+            "ss -tD a",
+            "curl gopher://localhost:6379/_FLUSHALL",
+            "curl GOPHER:/localhost:6379/_FLUSHALL",
+            "curl '{gopher:,gopher:}//localhost:6379/_FLUSHALL'",
+            "curl -H @a https://example.com",
+            "cargo tree",
+            "cargo metadata --offline",
+            "kubectx",
         ] {
             let text = text(command);
             assert_eq!(text, "may change something", "{command}");
+        }
+    }
+
+    #[test]
+    fn only_names_the_cluster_a_command_goes_to() {
+        for (command, wanted) in [
+            ("kubectl delete ns shop", Some("eu-prod")),
+            ("kubectl -n shop delete pod $POD", Some("eu-prod")),
+            ("KUBECONFIG=~/.kube/prod kubectl delete ns shop", None),
+            ("KUBECONFIG=prod.yaml kubectl delete ns shop", None),
+            ("kubectl --kubeconfig prod.yaml delete ns shop", None),
+            ("kubectl --kubeconfig=prod.yaml delete ns shop", None),
+            ("kubectl --cluster prod delete ns shop", None),
+            ("kubectl delete ns shop --server=https://prod:6443", None),
+            ("kubectl -s https://prod:6443 delete ns shop", None),
+            ("kubectl -shttps://prod:6443 delete ns shop", None),
+            ("kubectl --context prod delete ns shop", Some("prod")),
+            ("kubectl --context a --cluster b delete ns shop", None),
+            (
+                "KUBECONFIG=prod.yaml kubectl --context prod delete ns shop",
+                Some("prod"),
+            ),
+            ("kubectl --context $PROD delete ns shop", None),
+            ("kubectl --context=\"eu-$PROD\" delete ns shop", None),
+            ("kubectl --context= delete ns shop", None),
+            ("kubectl $OPTIONS delete ns shop", None),
+            ("sudo kubectl delete ns shop", None),
+            // What the commands in front of it have changed.
+            (
+                "kubectl config use-context prod && kubectl delete ns shop",
+                Some("prod"),
+            ),
+            (
+                "kubectl config use-context prod && kubectl get ns && kubectl delete ns shop",
+                Some("prod"),
+            ),
+            ("kubectx prod && kubectl delete ns shop", Some("prod")),
+            ("kubectx - && kubectl delete ns shop", None),
+            (
+                "kubectl config use-context $PROD && kubectl delete ns shop",
+                None,
+            ),
+            // It may not have worked.
+            (
+                "kubectl config use-context prod; kubectl delete ns shop",
+                None,
+            ),
+            (
+                "kubectl config use-context prod && echo; kubectl delete ns shop",
+                None,
+            ),
+            (
+                "kubectl config use-context prod || kubectl delete ns shop",
+                None,
+            ),
+            ("oc login https://prod:6443 && oc delete project shop", None),
+            (
+                "export KUBECONFIG=prod.yaml && kubectl delete ns shop",
+                None,
+            ),
+            ("KUBECONFIG=prod.yaml; kubectl delete ns shop", None),
+            (
+                "aws eks update-kubeconfig --name prod && kubectl delete ns shop",
+                None,
+            ),
+            ("cp prod ~/.kube/config && kubectl delete ns shop", None),
+            // These do not change that.
+            (
+                "KUBECONFIG=a kubectl config use-context b && kubectl delete ns shop",
+                Some("eu-prod"),
+            ),
+            (
+                "kubectl config set-context --current -n shop && kubectl delete pod web",
+                Some("eu-prod"),
+            ),
+            (
+                "docker push shop && kubectl rollout restart deployment/web",
+                Some("eu-prod"),
+            ),
+            ("kustomize build . | kubectl apply -f -", Some("eu-prod")),
+            // Two of them.
+            (
+                "kubectl --context a delete ns shop; kubectl --context b delete ns shop",
+                None,
+            ),
+            (
+                "kubectl --context a get deploy web -o yaml | kubectl apply -f -",
+                Some("eu-prod"),
+            ),
+            (
+                "kubectl delete pod web; kubectl delete pod db",
+                Some("eu-prod"),
+            ),
+        ] {
+            let wanted = Verdict::ChangesCluster(wanted.map(String::from));
+            assert_eq!(Verdict::of(command, Some("eu-prod")), wanted, "{command}");
         }
     }
 }

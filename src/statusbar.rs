@@ -353,13 +353,7 @@ impl StatusBar {
         if let Some((summary, numbers, branch, total)) = &git
             && let Some(room) = git_room
         {
-            let tint = if summary.conflicts > 0 {
-                red
-            } else if summary.is_clean() {
-                green
-            } else {
-                yellow
-            };
+            let tint = tint(summary, settings.theme.fg, [green, yellow, red]);
             let whole = total - branch + room;
             start -= whole;
             // Without the gap the pen leaves behind, but with some room on both sides.
@@ -444,6 +438,17 @@ impl StatusBar {
             .stringFromDate(&NSDate::now())
             .to_string();
         pen.text(&time, "", lavender);
+    }
+}
+
+/// The color of a branch: one of `colors` for clean, changed and in conflict, and `plain` if nobody
+/// knows.
+fn tint(summary: &Summary, plain: Rgb, colors: [Rgb; 3]) -> Rgb {
+    match summary {
+        s if s.is_unknown => plain,
+        s if s.conflicts > 0 => colors[2],
+        s if s.is_clean() => colors[0],
+        _ => colors[1],
     }
 }
 
@@ -648,5 +653,19 @@ mod tests {
         assert_eq!(share(60.0, [None, Some((50.0, 10.0))]), [None, Some(10.0)]);
         assert_eq!(share(59.0, [None, Some((50.0, 10.0))]), [None, None]);
         assert_eq!(share(10.0, [None, None]), [None, None]);
+    }
+
+    #[test]
+    fn green_only_if_git_says_so() {
+        let [plain, green, yellow, red] = [0, 1, 2, 3].map(|n| Rgb(n, 0, 0));
+        let color = |summary| tint(&summary, plain, [green, yellow, red]);
+        let mut summary = Summary::default();
+        assert_eq!(color(summary.clone()), green);
+        summary.changed = 1;
+        assert_eq!(color(summary.clone()), yellow);
+        summary.conflicts = 1;
+        assert_eq!(color(summary.clone()), red);
+        summary.is_unknown = true;
+        assert_eq!(color(summary), plain);
     }
 }

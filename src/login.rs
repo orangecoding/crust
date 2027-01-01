@@ -52,6 +52,24 @@ pub fn set(on: bool, prefs: &NSUserDefaults) -> Result<(), String> {
     Ok(())
 }
 
+/// What the setting has to say. The user can also change that in the System Settings, and what
+/// macOS does counts, whatever Crust has wanted.
+pub fn applies(wanted: bool) -> bool {
+    match place() {
+        Some(_) => in_effect(wanted, status()),
+        None => wanted,
+    }
+}
+
+fn in_effect(wanted: bool, status: SMAppServiceStatus) -> bool {
+    match status {
+        SMAppServiceStatus::Enabled => true,
+        SMAppServiceStatus::NotRegistered | SMAppServiceStatus::RequiresApproval => false,
+        // It has never heard of the app, and the next start tries again.
+        _ => wanted,
+    }
+}
+
 /// Brings the system in line with the setting when the app starts. Returns what applies from now
 /// on: whoever took the app out in the System Settings does not want it back.
 pub fn sync(wanted: bool, prefs: &NSUserDefaults) -> bool {
@@ -68,12 +86,9 @@ pub fn sync(wanted: bool, prefs: &NSUserDefaults) -> bool {
         (true, SMAppServiceStatus::Enabled) if moved => {
             let _ = set(true, prefs);
         }
-        (true, SMAppServiceStatus::NotRegistered | SMAppServiceStatus::RequiresApproval) => {
-            return false;
-        }
         _ => {}
     }
-    wanted
+    applies(wanted)
 }
 
 /// Whether the system started the app by itself, and nobody is waiting for its window.
@@ -87,4 +102,22 @@ pub fn is_reason_for_start() -> bool {
         unsafe { msg_send![&event, paramDescriptorForKeyword: four(b"prdt")] };
     let login = four(b"lgit");
     reason.is_some_and(|r| r.enumCodeValue() == login || r.typeCodeValue() == login)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_setting_says_what_macos_does() {
+        for wanted in [true, false] {
+            let says = |status| in_effect(wanted, status);
+            assert!(says(SMAppServiceStatus::Enabled), "allowed again");
+            assert!(!says(SMAppServiceStatus::RequiresApproval));
+            assert!(!says(SMAppServiceStatus::NotRegistered));
+            assert_eq!(says(SMAppServiceStatus::NotFound), wanted);
+        }
+        // Tests do not get into the login items.
+        assert!(applies(true) && !applies(false));
+    }
 }

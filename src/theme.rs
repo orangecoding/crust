@@ -31,6 +31,36 @@ pub struct Theme {
     pub ansi: [Rgb; 16],
 }
 
+/// For a light ground. All of them can be read there, white as well, which becomes a grey.
+const PAPER: [Rgb; 16] = [
+    Rgb::hex(0x263238),
+    Rgb::hex(0xc62828),
+    Rgb::hex(0x2e7d32),
+    Rgb::hex(0x8f6200),
+    Rgb::hex(0x1565c0),
+    Rgb::hex(0xa8327c),
+    Rgb::hex(0x00757f),
+    Rgb::hex(0x546e7a),
+    Rgb::hex(0x607d8b),
+    Rgb::hex(0xd84343),
+    Rgb::hex(0x388e3c),
+    Rgb::hex(0xa87400),
+    Rgb::hex(0x1e7fd6),
+    Rgb::hex(0xc2488f),
+    Rgb::hex(0x00868f),
+    Rgb::hex(0x78909c),
+];
+
+/// How well one color stands out from another, from 1 to 21, the way the rules for web pages count.
+fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let light = |c: Rgb| {
+        let part = |v: u8| (v as f32 / 255.0).powf(2.2);
+        0.2126 * part(c.0) + 0.7152 * part(c.1) + 0.0722 * part(c.2) + 0.05
+    };
+    let (a, b) = (light(a), light(b));
+    a.max(b) / a.min(b)
+}
+
 impl Theme {
     /// The built-in theme, used when there is no iTerm2 or Terminal profile to take over.
     pub const GLAS: Theme = Theme {
@@ -57,6 +87,27 @@ impl Theme {
             Rgb::hex(0xffffff),
         ],
     };
+
+    /// The colors on a ground that somebody else has chosen, as far as nothing else is known about
+    /// them. Those of the built-in theme are made for a dark one.
+    pub fn on(bg: Rgb) -> Theme {
+        let text = Theme::text_on(bg);
+        if text != Rgb(0, 0, 0) {
+            return Theme { bg, ..Theme::GLAS };
+        }
+        // Some grounds are only just light, and need darker colors than white paper does.
+        let readable = |c: Rgb| {
+            let mut darker = (0..10).map(|n| c.mix(text, n as f32 / 10.0));
+            darker.find(|c| contrast(*c, bg) >= 3.0).unwrap_or(text)
+        };
+        Theme {
+            fg: text,
+            bg,
+            cursor: text,
+            selection: bg.mix(text, 0.2),
+            ansi: PAPER.map(readable),
+        }
+    }
 
     /// Color for an index of alacritty's table: 0-15 ANSI, 16-231 cube, 232-255 gray ramp,
     /// then the named colors (foreground, background, cursor, dim variants).
@@ -169,5 +220,31 @@ mod tests {
         assert_eq!(t.indexed(257), t.bg);
         assert_eq!(t.indexed(258), t.cursor);
         assert_eq!(t.indexed(260), t.dim(t.ansi[1]));
+    }
+
+    #[test]
+    fn a_light_ground_gets_dark_colors() {
+        // White paper, the yellow and the beige one of Terminal, and a grey that is only just light.
+        for bg in [0xffffff, 0xfef49c, 0xdfdbc3, 0x929292, 0x808080].map(Rgb::hex) {
+            let t = Theme::on(bg);
+            assert_eq!((t.bg, t.fg, t.cursor), (bg, Rgb(0, 0, 0), Rgb(0, 0, 0)));
+            for c in t.ansi.into_iter().chain([t.fg]) {
+                assert!(contrast(c, bg) >= 3.0, "{c:?} on {bg:?}");
+            }
+            assert!(contrast(t.fg, t.selection) >= 3.0, "{bg:?}");
+        }
+        assert_eq!(Theme::on(Rgb(255, 255, 255)).ansi, PAPER);
+        // Dark ones keep what they have always had.
+        assert_eq!(Theme::on(Theme::GLAS.bg), Theme::GLAS);
+        let black = Theme::on(Rgb(0, 0, 0));
+        assert_eq!((black.fg, black.ansi), (Theme::GLAS.fg, Theme::GLAS.ansi));
+    }
+
+    #[test]
+    fn contrast_goes_from_1_to_21() {
+        let (black, white) = (Rgb(0, 0, 0), Rgb(255, 255, 255));
+        assert_eq!(contrast(white, white), 1.0);
+        assert!((contrast(black, white) - 21.0).abs() < 0.01);
+        assert_eq!(contrast(black, white), contrast(white, black));
     }
 }

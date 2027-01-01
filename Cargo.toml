@@ -1,6 +1,6 @@
 [package]
 name = "crust"
-version = "2.6.1"
+version = "2.7.0"
 edition = "2024"
 description = "A small native terminal for macOS"
 repository = "https://github.com/orangecoding/crust"
@@ -26,6 +26,7 @@ objc2-service-management = "0.3"
 objc2-uniform-type-identifiers = "0.3"
 objc2-user-notifications = "0.3"
 polling = "3"
+unicode-width = "0.2"
 
 [profile.dev]
 debug = "line-tables-only"

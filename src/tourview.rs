@@ -22,7 +22,7 @@ use crate::settings::Recorder;
 use crate::statusbar::Example;
 use crate::theme::{Rgb, Theme};
 use crate::tour::{self, Act, Setup, Shown, Spot, Stop};
-use crate::ui::{self, color, height_of, mods, rect};
+use crate::ui::{self, color, height_of, is_command, mods, rect};
 
 /// Width of a card.
 const CARD: f64 = 420.0;
@@ -347,12 +347,16 @@ impl TourView {
     fn give_room_back(&self) {
         let Some(window) = self.window() else { return };
         window.setContentMinSize(crate::app::SMALLEST);
+        // It fills the screen now and gets its size from before back later, see `left_full_screen`.
+        if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            return;
+        }
         let Some((old, grown)) = self.ivars().grown.take() else {
             return;
         };
         // Not if the user has found a better size for it in the meantime.
         let now = window.frame();
-        if now.size != grown.size || window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+        if now.size != grown.size {
             return;
         }
         // Wherever it is by now, its upper left corner stays there.
@@ -361,6 +365,14 @@ impl TourView {
         let moved = NSPoint::new(now.origin.x, top - old.size.height);
         let origin = if has_moved { moved } else { old.origin };
         window.setFrame_display(NSRect::new(origin, old.size), true);
+    }
+
+    /// The window is one among others again, and what had to wait for that can be done.
+    pub fn left_full_screen(&self) {
+        match self.is_open() {
+            true => self.make_room(),
+            false => self.give_room_back(),
+        }
     }
 
     fn renew_cursors(&self) {
@@ -415,8 +427,7 @@ impl TourView {
             Some(Stop::Home) => "h",
             _ => return false,
         };
-        let char = event.charactersIgnoringModifiers();
-        let is_it = mods(event).cmd && char.is_some_and(|c| c.to_string() == wanted);
+        let is_it = is_command(event, wanted);
         if is_it && !is_calm() {
             self.ivars().nudged.set(Some(Instant::now()));
             self.start_timer();
@@ -1086,9 +1097,11 @@ fn welcome() -> Card {
 }
 
 fn ask() -> Card {
-    let state = {
+    let (state, promise) = {
         let settings = app().settings();
-        tour::ask_state(settings.assistant, settings.ask, app().limits_answer())
+        let answer = app().limits_answer();
+        let state = tour::ask_state(settings.assistant, settings.ask, answer);
+        (state, tour::ask_promise(settings.black_out))
     };
     let mut b = Builder::new(18.0, 16.0);
     b.key("⌘K");
@@ -1098,9 +1111,7 @@ fn ask() -> Card {
                 itself.";
     b.body(text, 13.0);
     b.paper(|b, x, width| {
-        let text = "No key, no extra account. Crust uses the one already on your Mac, and blacks \
-                    out passwords before it sends anything.";
-        b.small(x, width, text);
+        b.small(x, width, promise);
         b.setup(x, width, &state);
     });
     b.footer()

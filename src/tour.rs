@@ -194,6 +194,17 @@ pub fn ask_state(assistant: Option<Assistant>, asks: bool, answer: Answer) -> Se
     }
 }
 
+/// What the card about questions promises. `blacks_out` is false for those who have switched that
+/// off.
+pub fn ask_promise(blacks_out: bool) -> &'static str {
+    if blacks_out {
+        "No key, no extra account. Crust uses the one already on your Mac, and blacks out passwords \
+         before it sends anything."
+    } else {
+        "No key, no extra account. Crust uses the one already on your Mac."
+    }
+}
+
 pub fn home_state(state: &home::State) -> Setup {
     let (light, text) = match state {
         home::State::Empty => (Light::Off, "Not set up yet".into()),
@@ -452,5 +463,14 @@ mod tests {
         let branch = branch();
         assert_eq!(branch.numbers(), "↓2 ↑1 +1 !3 ?2");
         assert!(!branch.is_clean() && branch.conflicts == 0);
+    }
+
+    #[test]
+    fn promises_only_what_is_switched_on() {
+        assert!(ask_promise(true).ends_with("blacks out passwords before it sends anything."));
+        assert!(!ask_promise(false).contains("passwords"));
+        for blacks_out in [true, false] {
+            assert!(ask_promise(blacks_out).starts_with("No key, no extra account."));
+        }
     }
 }

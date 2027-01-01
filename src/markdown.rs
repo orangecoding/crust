@@ -35,12 +35,17 @@ pub fn blocks(markdown: &str) -> Vec<(Block, Vec<Span>)> {
         let item = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "));
         if line.is_empty() {
             goes_on = false;
-        } else if let Some(language) = line.strip_prefix("```") {
-            let indent = raw.len() - raw.trim_start().len();
+        } else if let Some((marker, ticks, language)) = fence(line) {
+            let indent = raw.len() - raw.trim_start().len() + marker.len();
+            // The box stands for an item itself, but the number of a step says something.
+            if is_step(marker) {
+                blocks.push((Block::Text, marker.trim().into()));
+            }
             let mut code = Vec::new();
             let mut is_complete = false;
             for line in lines.by_ref() {
-                if line.trim() == "```" {
+                // Fewer are a part of it, as in the text of another Markdown file.
+                if line.trim().len() >= ticks && line.trim().chars().all(|c| c == '`') {
                     is_complete = true;
                     break;
                 }
@@ -84,6 +89,24 @@ pub fn blocks(markdown: &str) -> Vec<(Block, Vec<Span>)> {
     blocks.into_iter().map(read).collect()
 }
 
+/// The beginning of a block of code: what makes it a part of a list, how many backticks there are,
+/// and the language.
+fn fence(line: &str) -> Option<(&str, usize, &str)> {
+    let rest = match is_step(line) {
+        true => line.split_once(' ')?.1,
+        false => line
+            .strip_prefix(['-', '*'])
+            .filter(|r| r.starts_with(' '))
+            .unwrap_or(line),
+    };
+    let rest = rest.trim_start();
+    let language = rest.trim_start_matches('`');
+    let ticks = rest.len() - language.len();
+    // With more of them on the same line it is a piece of code in a sentence.
+    let begins = ticks >= 3 && !language.contains('`');
+    begins.then_some((&line[..line.len() - rest.len()], ticks, language))
+}
+
 /// Text that is not Markdown.
 pub fn plain(text: &str) -> (Block, Vec<Span>) {
     let span = Span {
@@ -123,6 +146,9 @@ fn command_in(code: &[&str]) -> Option<String> {
                 c,
                 '\u{ad}' | '\u{61c}' | '\u{feff}' | '\u{2028}'..='\u{202e}'
             )
+            // These look like a space, or like nothing at all, and a shell takes them for letters.
+            || matches!(c, '\u{a0}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}')
+            || matches!(c, '\u{180e}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}')
             || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{206f}' | '\u{e0000}'..)
     };
     (!line.ends_with('\\') && !line.contains(is_hidden)).then(|| line.into())
@@ -134,7 +160,7 @@ fn spans(text: &str) -> Vec<Span> {
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
         let special = match c {
-            '`' => between(rest, "`", "`").map(|(text, after)| {
+            '`' => code(rest).map(|(text, after)| {
                 let span = Span {
                     text: text.into(),
                     code: true,
@@ -142,8 +168,8 @@ fn spans(text: &str) -> Vec<Span> {
                 };
                 (span, after)
             }),
-            '[' => between(rest, "[", "](").and_then(|(text, after)| {
-                let (address, after) = after.split_once(')')?;
+            '[' => brackets(rest).and_then(|(text, after)| {
+                let (address, after) = after.strip_prefix('(')?.split_once(')')?;
                 // Everything else stays text, wherever it would lead.
                 let link = address.starts_with("https://").then(|| address.into());
                 let span = Span {
@@ -172,6 +198,11 @@ fn spans(text: &str) -> Vec<Span> {
             }
             plain.bold = !plain.bold;
             rest = after;
+        } else if c == '`' {
+            // All of them, since a few of them could look like the beginning of another piece.
+            let after = rest.trim_start_matches('`');
+            plain.text.push_str(&rest[..rest.len() - after.len()]);
+            rest = after;
         } else {
             plain.text.push(c);
             rest = &rest[c.len_utf8()..];
@@ -183,8 +214,40 @@ fn spans(text: &str) -> Vec<Span> {
     spans
 }
 
-fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<(&'a str, &'a str)> {
-    text.strip_prefix(start)?.split_once(end)
+/// What is between backticks, and the rest. As many of them end it as there are at the beginning, so
+/// that other ones can be in it.
+fn code(text: &str) -> Option<(&str, &str)> {
+    let inside = text.trim_start_matches('`');
+    let ticks = text.len() - inside.len();
+    let mut at = 0;
+    while let Some(next) = inside[at..].find('`') {
+        let start = at + next;
+        let after = inside[start..].trim_start_matches('`');
+        at = inside.len() - after.len();
+        if at - start == ticks {
+            let code = &inside[..start];
+            // A space on both sides keeps them apart from backticks in the code.
+            let bare = code.strip_prefix(' ').and_then(|c| c.strip_suffix(' '));
+            return Some((bare.filter(|c| !c.trim().is_empty()).unwrap_or(code), after));
+        }
+    }
+    None
+}
+
+/// What is in brackets, and the rest. There can be other brackets in it.
+fn brackets(text: &str) -> Option<(&str, &str)> {
+    let mut depth = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some((&text[1..i], &text[i + 1..])).filter(|(inside, _)| !inside.is_empty());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -260,6 +323,116 @@ mod tests {
             "```sh\n```",
         ] {
             assert_eq!(read(other)[0].0, Code, "{other}");
+        }
+    }
+
+    /// Every block with its text.
+    fn read(text: &str) -> Vec<(Block, String)> {
+        let flat = |spans: Vec<Span>| spans.into_iter().map(|s| s.text).collect();
+        let all = blocks(text).into_iter();
+        all.map(|(block, spans)| (block, flat(spans))).collect()
+    }
+
+    #[test]
+    fn code_ends_where_it_should() {
+        use Block::*;
+        let check = |text: &str, wanted: &[(Block, &str)]| {
+            let wanted: Vec<_> = wanted.iter().map(|(b, t)| (*b, t.to_string())).collect();
+            assert_eq!(read(text), wanted, "{text}");
+        };
+        check(
+            "Put this in:\n````md\n# Use\n```sh\nmake\n```\n````\nThen:\n```sh\ngit add a\n```\nDone",
+            &[
+                (Text, "Put this in:"),
+                (Code, "# Use\n```sh\nmake\n```"),
+                (Text, "Then:"),
+                (Command, "git add a"),
+                (Text, "Done"),
+            ],
+        );
+        check("```sh\nls\n`````\nmore", &[(Command, "ls"), (Text, "more")]);
+        check("```\na\n``` b\n```", &[(Code, "a\n``` b")]);
+        check(
+            "- ```sh\n  ls\n  ```\n* ```rust\n  fn a() {\n      b();\n  }\n  ```\nEnd",
+            &[
+                (Command, "ls"),
+                (Code, "fn a() {\n    b();\n}"),
+                (Text, "End"),
+            ],
+        );
+        check(
+            "1. ```sh\n   ls\n   ```\n12. Then:\n    ```sh\n    make\n    ```\nEnd",
+            &[
+                (Text, "1."),
+                (Command, "ls"),
+                (Text, "12. Then:"),
+                (Command, "make"),
+                (Text, "End"),
+            ],
+        );
+        check(
+            "```ls``` shows it\nand more",
+            &[(Text, "ls shows it and more")],
+        );
+    }
+
+    #[test]
+    fn code_in_a_sentence() {
+        let check = |text: &str, wanted: &[(&str, bool)]| {
+            let read = spans(text);
+            let read: Vec<_> = read.iter().map(|s| (s.text.as_str(), s.code)).collect();
+            assert_eq!(read, wanted, "{text}");
+        };
+        check("``a `b` c`` d", &[("a `b` c", true), (" d", false)]);
+        check(
+            "`` `a` `` and ` `",
+            &[("`a`", true), (" and ", false), (" ", true)],
+        );
+        check(
+            "an empty `` here, and `a`",
+            &[("an empty `` here, and ", false), ("a", true)],
+        );
+        check("``a` b", &[("``a` b", false)]);
+        check("a ```", &[("a ```", false)]);
+        check("[](https://a.de)", &[("[](https://a.de)", false)]);
+    }
+
+    #[test]
+    fn a_link_begins_at_its_own_bracket() {
+        let check = |text: &str, wanted: &[(&str, bool)]| {
+            let read = spans(text);
+            let read: Vec<_> = read
+                .iter()
+                .map(|s| (s.text.as_str(), s.link.is_some()))
+                .collect();
+            assert_eq!(read, wanted, "{text}");
+        };
+        check(
+            "Answer [y/N], see [docs](https://a.de)",
+            &[("Answer [y/N], see ", false), ("docs", true)],
+        );
+        check(
+            "[a[0]](https://a.de) [1]",
+            &[("a[0]", true), (" [1]", false)],
+        );
+        check(
+            "a[0 [docs](https://a.de)",
+            &[("a[0 ", false), ("docs", true)],
+        );
+    }
+
+    #[test]
+    fn nothing_in_a_command_is_invisible() {
+        for c in
+            "\u{a0}\u{34f}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180e}\u{2800}\u{3164}\u{ffa0}".chars()
+        {
+            let answer = format!("```sh\nrm a{c}b\n```");
+            assert_eq!(read(&answer)[0].0, Block::Code, "{:x}", c as u32);
+        }
+        // In the names of screenshots, a wide space, and behind an emoji.
+        for c in ['\u{202f}', '\u{3000}', '\u{fe0f}'] {
+            let answer = format!("```sh\nrm 'a{c}b'\n```");
+            assert_eq!(read(&answer)[0].0, Block::Command, "{:x}", c as u32);
         }
     }
 }

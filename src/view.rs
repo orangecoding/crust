@@ -28,12 +28,14 @@ use crate::input::{self, Action, Key, Mods, MouseKind, Protocol};
 use crate::kube::Pod;
 use crate::links::{self, Excerpt, Link, Target};
 use crate::renderer::{Look, Renderer};
-use crate::session::{GridSize, Session};
+use crate::session::{GridSize, Session, selected_text};
 use crate::theme::Rgb;
 use crate::ui::mods;
 
 /// Space around the grid, in points.
 const PADDING: (f64, f64) = (6.0, 4.0);
+/// Pixels per point, as long as there is no window that says it.
+const SCALE: f64 = 2.0;
 /// How long nothing may change before the additional buffers go.
 const QUIET: Duration = Duration::from_secs(1);
 
@@ -54,9 +56,10 @@ pub struct Ivars {
     key: RefCell<Option<Key>>,
     /// Trackpad movement that did not add up to a full line yet.
     scroll_rest: Cell<f64>,
-    /// Mouse button a program is being told about.
-    reported_button: Cell<Option<u8>>,
+    buttons: Cell<Buttons>,
     last_cell: Cell<(usize, usize)>,
+    /// The half of that cell the pointer was on.
+    last_side: Cell<Side>,
     /// Lines to scroll per frame while a selection is dragged past the edge.
     edge_scroll: Cell<i32>,
     /// The link under the pointer while Command is held.
@@ -80,8 +83,38 @@ struct Hit {
     col: usize,
     row: usize,
     side: Side,
-    /// 1 above the view, -1 below.
+    /// 1 above what can be seen of the view, -1 below.
     beyond: i32,
+}
+
+/// The mouse buttons a program is being told about, one bit for each.
+#[derive(Clone, Copy, Default)]
+struct Buttons(u8);
+
+impl Buttons {
+    fn has(self, button: u8) -> bool {
+        self.0 & 1 << button != 0
+    }
+
+    /// Returns whether the program wants to know about it. One that has ended since a button went
+    /// down does not, and the shell would take the release for something typed.
+    fn note(&mut self, kind: MouseKind, button: u8, mode: TermMode, shift: bool) -> bool {
+        let wanted = match kind {
+            MouseKind::Press => mode.intersects(TermMode::MOUSE_MODE) && !shift,
+            MouseKind::Release => self.has(button) && mode.intersects(TermMode::MOUSE_MODE),
+            MouseKind::Drag => {
+                let all = TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION;
+                self.has(button) && mode.intersects(all)
+            }
+            MouseKind::Move => mode.contains(TermMode::MOUSE_MOTION) && !shift,
+        };
+        match kind {
+            MouseKind::Press if wanted => self.0 |= 1 << button,
+            MouseKind::Press | MouseKind::Release => self.0 &= !(1 << button),
+            _ => {}
+        }
+        wanted
+    }
 }
 
 define_class!(
@@ -235,9 +268,12 @@ define_class!(
         fn paste(&self, _sender: Option<&AnyObject>) {
             let board = NSPasteboard::generalPasteboard();
             if let Some(text) = board.stringForType(unsafe { NSPasteboardTypeString }) {
+                let (text, session) = (text.to_string(), app().active());
+                let bracketed =
+                    session.is_some_and(|s| s.mode().contains(TermMode::BRACKETED_PASTE));
                 // Several lines can already be several commands.
-                app().typed(true);
-                self.insert(&text.to_string());
+                app().typed(input::paste_enters(&text, bracketed));
+                self.insert(&text);
             }
         }
 
@@ -268,7 +304,7 @@ define_class!(
                 2 => SelectionType::Semantic,
                 _ => SelectionType::Lines,
             };
-            let mut term = session.term.lock();
+            let mut term = session.on_screen();
             let point = to_grid(&hit, term.grid().display_offset());
             term.selection = Some(Selection::new(kind, point, hit.side));
             drop(term);
@@ -280,7 +316,7 @@ define_class!(
             if self.ivars().pressed.borrow().is_some() {
                 return;
             }
-            if self.ivars().reported_button.get().is_some() {
+            if self.ivars().buttons.get().has(0) {
                 self.report_mouse(event, MouseKind::Drag, 0);
                 return;
             }
@@ -302,12 +338,12 @@ define_class!(
                 return;
             }
             self.ivars().edge_scroll.set(0);
-            if self.ivars().reported_button.get().is_some() {
+            if self.ivars().buttons.get().has(0) {
                 self.report_mouse(event, MouseKind::Release, 0);
                 return;
             }
             let Some(session) = app().active() else { return };
-            let mut term = session.term.lock();
+            let mut term = session.on_screen();
             let mut target = None;
             if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
                 term.selection = None;
@@ -328,6 +364,11 @@ define_class!(
             self.report_mouse(event, MouseKind::Press, 2);
         }
 
+        #[unsafe(method(rightMouseDragged:))]
+        fn right_mouse_dragged(&self, event: &NSEvent) {
+            self.report_mouse(event, MouseKind::Drag, 2);
+        }
+
         #[unsafe(method(rightMouseUp:))]
         fn right_mouse_up(&self, event: &NSEvent) {
             self.report_mouse(event, MouseKind::Release, 2);
@@ -336,6 +377,11 @@ define_class!(
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, event: &NSEvent) {
             self.report_mouse(event, MouseKind::Press, 1);
+        }
+
+        #[unsafe(method(otherMouseDragged:))]
+        fn other_mouse_dragged(&self, event: &NSEvent) {
+            self.report_mouse(event, MouseKind::Drag, 1);
         }
 
         #[unsafe(method(otherMouseUp:))]
@@ -452,7 +498,13 @@ define_class!(
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         fn set_marked_text(&self, string: &AnyObject, _selected: NSRange, _replace: NSRange) {
-            self.ivars().marked.replace(plain(string));
+            let text = plain(string);
+            let begins = self.ivars().marked.borrow().is_empty() && !text.is_empty();
+            self.ivars().marked.replace(text);
+            if begins && let Some(session) = app().active() {
+                // It appears at the cursor, which may be out of sight.
+                session.scroll(Scroll::Bottom);
+            }
             self.request_frame();
         }
 
@@ -507,9 +559,11 @@ define_class!(
 
 impl TerminalView {
     pub fn new(mtm: MainThreadMarker, font: (String, f64)) -> Result<Retained<Self>, String> {
-        let renderer = Renderer::new(FontSet::new(&font.0, font.1 * 2.0))?;
+        let renderer = Renderer::new(FontSet::new(&font.0, font.1 * SCALE))?;
         let layer = CALayer::new();
         layer.setOpaque(false);
+        // The font has been loaded for this one. A screen with another scale gets its own.
+        layer.setContentsScale(SCALE);
 
         let this = Self::alloc(mtm).set_ivars(Ivars {
             renderer: RefCell::new(renderer),
@@ -524,8 +578,9 @@ impl TerminalView {
             marked: RefCell::default(),
             key: RefCell::default(),
             scroll_rest: Cell::new(0.0),
-            reported_button: Cell::new(None),
+            buttons: Cell::default(),
             last_cell: Cell::new((0, 0)),
+            last_side: Cell::new(Side::Left),
             edge_scroll: Cell::new(0),
             hover: RefCell::default(),
             searched: Cell::new(None),
@@ -601,7 +656,7 @@ impl TerminalView {
     }
 
     fn scale(&self) -> f64 {
-        self.window().map_or(2.0, |w| w.backingScaleFactor())
+        self.window().map_or(SCALE, |w| w.backingScaleFactor())
     }
 
     fn load_font(&self) {
@@ -647,7 +702,7 @@ impl TerminalView {
         if offset > 0 {
             // Scrolled up, and the first line of all has to be within reach. The archive always
             // leaves more lines above than are hidden here.
-            return hidden.min((history - offset) as f64 * line);
+            return hidden.min(history.saturating_sub(offset) as f64 * line);
         }
         let last = (0..grid.screen_lines() as i32).rev().map(Line);
         let mut last = last.take_while(|l| *l > grid.cursor.point.line);
@@ -662,7 +717,7 @@ impl TerminalView {
         let Some(session) = app().active() else {
             return;
         };
-        let text = session.term.lock().selection_to_string();
+        let text = selected_text(&session.term.lock());
         if let Some(text) = text.filter(|t| !t.is_empty()) {
             set_pasteboard(&text);
         }
@@ -754,7 +809,7 @@ impl TerminalView {
         let buffer = iv.buffers.borrow_mut().free(renderer.device(), size)?;
         session.acknowledge();
         {
-            let term = session.term.lock();
+            let term = session.on_screen();
             let hover = iv.hover.borrow();
             // New output can have moved the text away from under the pointer.
             let link = hover
@@ -910,24 +965,37 @@ impl TerminalView {
         let p = self.convertPoint_fromView(place, None);
         let (scale, grid) = (self.scale(), self.grid_size());
         let x = (p.x - PADDING.0) * scale / grid.cell_width as f64;
-        let y = (p.y - PADDING.1) * scale / grid.cell_height as f64;
         let col = x.clamp(0.0, grid.cols as f64 - 0.01);
+        let (top, bottom) = self.in_sight();
         Hit {
             col: col as usize,
-            row: y.clamp(0.0, grid.rows as f64 - 0.01) as usize,
+            row: self.row_at(p.y),
             side: if col.fract() < 0.5 {
                 Side::Left
             } else {
                 Side::Right
             },
-            beyond: if p.y < 0.0 {
+            beyond: if p.y < top {
                 1
-            } else if p.y > self.bounds().size.height {
+            } else if p.y > bottom {
                 -1
             } else {
                 0
             },
         }
+    }
+
+    /// The row at a height of the view, clamped to the grid.
+    fn row_at(&self, y: f64) -> usize {
+        let grid = self.grid_size();
+        let row = (y - PADDING.1) * self.scale() / grid.cell_height as f64;
+        row.clamp(0.0, grid.rows as f64 - 0.01) as usize
+    }
+
+    /// From where to where the view can be seen. While a line is open below, a part is cut off.
+    fn in_sight(&self) -> (f64, f64) {
+        let part = self.visibleRect();
+        (part.origin.y, part.origin.y + part.size.height)
     }
 
     /// The link at a place in the window.
@@ -938,7 +1006,7 @@ impl TerminalView {
         }
         let (session, hit) = (app().active()?, self.hit_at(place));
         let excerpt = {
-            let term = session.term.lock();
+            let term = session.on_screen();
             Excerpt::new(&term, to_grid(&hit, term.grid().display_offset()))
         };
         // Compilers and git often name files from the top of the project.
@@ -946,12 +1014,15 @@ impl TerminalView {
         let top = here.as_deref().and_then(git::find).map(|r| r.top);
         let directories: Vec<_> = here.into_iter().chain(top).collect();
         let pod = || {
-            let offset = session.term.lock().grid().display_offset();
+            let offset = session.on_screen().grid().display_offset();
             let pod = session.pod_at(to_grid(&hit, offset));
             self.trim_later();
             pod
         };
-        excerpt?.link(&directories).or_else(pod)
+        // On a server or in a pod the same names belong to other files.
+        let is_here = !session.is_elsewhere() && session.far().is_none();
+        let directories = is_here.then_some(&directories[..]);
+        excerpt?.link(directories).or_else(pod)
     }
 
     /// Lets the user choose what to do with a pod. While a program is running, the command goes to
@@ -1005,11 +1076,20 @@ impl TerminalView {
     }
 
     fn extend_selection(&self, hit: &Hit) {
+        // Beyond the edge it goes up to the last row that can be seen.
+        let (top, bottom) = self.in_sight();
+        let row = match hit.beyond {
+            0 => hit.row,
+            1 => self.row_at(top),
+            _ => self.row_at(bottom - 1.0),
+        };
+        let hit = &Hit { row, ..*hit };
         self.ivars().last_cell.set((hit.col, hit.row));
+        self.ivars().last_side.set(hit.side);
         let Some(session) = app().active() else {
             return;
         };
-        let mut term = session.term.lock();
+        let mut term = session.on_screen();
         let point = to_grid(hit, term.grid().display_offset());
         if let Some(selection) = &mut term.selection {
             selection.update(point, hit.side);
@@ -1026,7 +1106,7 @@ impl TerminalView {
         self.extend_selection(&Hit {
             col,
             row,
-            side: Side::Right,
+            side: self.ivars().last_side.get(),
             beyond: lines,
         });
     }
@@ -1039,17 +1119,9 @@ impl TerminalView {
             return false;
         };
         let (mode, m) = (session.mode(), mods(event));
-        let wanted = match kind {
-            MouseKind::Press => mode.intersects(TermMode::MOUSE_MODE) && !m.shift,
-            MouseKind::Release => iv.reported_button.get().is_some(),
-            MouseKind::Drag => mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION),
-            MouseKind::Move => mode.contains(TermMode::MOUSE_MOTION) && !m.shift,
-        };
-        match kind {
-            MouseKind::Press => iv.reported_button.set(wanted.then_some(button)),
-            MouseKind::Release => iv.reported_button.set(None),
-            _ => {}
-        }
+        let mut buttons = iv.buttons.get();
+        let wanted = buttons.note(kind, button, mode, m.shift);
+        iv.buttons.set(buttons);
         if !wanted {
             return false;
         }
@@ -1136,7 +1208,7 @@ impl TerminalView {
 
 fn visible_text() -> Option<String> {
     let session = try_app()?.active()?;
-    let term = session.term.lock();
+    let term = session.on_screen();
     let offset = term.grid().display_offset();
     let last = Point::new(term.screen_lines() - 1, term.last_column());
     let start = viewport_to_point(offset, Point::new(0, Column(0)));
@@ -1214,4 +1286,46 @@ fn plain(string: &AnyObject) -> String {
         .downcast_ref::<NSString>()
         .map(|s| s.to_string())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DRAGS: TermMode = TermMode::MOUSE_DRAG;
+
+    #[test]
+    fn every_button_that_went_down_comes_up_again() {
+        use MouseKind::*;
+        let mut buttons = Buttons::default();
+        let mut note = |kind, button| buttons.note(kind, button, DRAGS, false);
+        assert!(!note(Drag, 2), "not even pressed");
+        assert!(note(Press, 0) && note(Press, 2));
+        assert!(note(Drag, 0) && note(Drag, 2) && !note(Drag, 1));
+        assert!(note(Release, 2));
+        assert!(!note(Drag, 2) && note(Drag, 0));
+        assert!(note(Release, 0));
+        assert!(!note(Release, 0), "only once");
+    }
+
+    #[test]
+    fn nobody_hears_about_the_mouse_after_the_program_has_ended() {
+        use MouseKind::*;
+        let mut buttons = Buttons::default();
+        assert!(buttons.note(Press, 0, DRAGS, false));
+        assert!(!buttons.note(Drag, 0, TermMode::NONE, false));
+        assert!(!buttons.note(Release, 0, TermMode::NONE, false));
+        assert!(!buttons.has(0));
+        assert!(!buttons.note(Press, 2, TermMode::NONE, false));
+        assert!(!buttons.note(Drag, 2, DRAGS, false), "not its click");
+    }
+
+    #[test]
+    fn shift_keeps_one_button_and_not_the_other() {
+        use MouseKind::*;
+        let mut buttons = Buttons::default();
+        assert!(!buttons.note(Press, 0, DRAGS, true));
+        assert!(buttons.note(Press, 2, DRAGS, false));
+        assert!(!buttons.has(0), "this one selects text");
+    }
 }

@@ -18,6 +18,8 @@ const PLUS: f64 = 32.0;
 /// For the arrow that says there is a new version.
 const NEWS: f64 = 26.0;
 const CLOSE: f64 = 24.0;
+/// Below this width a click for a tab would often hit what closes it.
+const NARROW: f64 = 3.0 * CLOSE;
 /// Below this width a tab has no room for more than its name.
 const ROOMY: f64 = 110.0;
 /// How far the pointer has to move until a click becomes a drag.
@@ -60,6 +62,8 @@ pub struct Ivars {
     active: Cell<usize>,
     hover: Cell<Option<usize>>,
     drag: RefCell<Option<Drag>>,
+    /// The tab the last click was for, unless that has closed it.
+    clicked: Cell<Option<u64>>,
     /// There is a new version the user has not heard of.
     news: Cell<bool>,
     editor: RefCell<Option<Editor>>,
@@ -153,14 +157,19 @@ define_class!(
                 return self.open_port(i, event);
             }
             if let Some(i) = self.tab_at(x) {
-                if x < self.tab_rect(i).origin.x + CLOSE {
+                let id = self.ivars().tabs.borrow()[i].id;
+                let before = self.ivars().clicked.take();
+                // The second half of a double click is for the name, even if the first one has made
+                // the × appear below the pointer.
+                let is_double = event.clickCount() > 1 && before == Some(id);
+                if x < self.tab_rect(i).origin.x + self.close_width(i) && !is_double {
                     return app().close_tab_at(i);
                 }
+                self.ivars().clicked.set(Some(id));
                 app().select_tab(i);
                 if event.clickCount() == 2 {
                     return self.edit(i);
                 }
-                let id = self.ivars().tabs.borrow()[i].id;
                 let click = event.copy();
                 self.ivars().drag.replace(Some(Drag { id, click, start, x: None }));
                 return;
@@ -227,6 +236,16 @@ fn port_text(ports: &[u16]) -> Option<String> {
         0 => format!(":{first}"),
         more => format!(":{first} +{more}"),
     })
+}
+
+/// How much of a tab closes it, counted from its left edge. A narrow one has to be selected first.
+/// Otherwise there would be nothing left of it to select it with.
+fn close_width(tab: f64, is_selected: bool) -> f64 {
+    match (tab >= NARROW, is_selected) {
+        (true, _) => CLOSE,
+        (false, true) => CLOSE.min(tab / 2.0),
+        (false, false) => 0.0,
+    }
 }
 
 impl TabBar {
@@ -301,10 +320,14 @@ impl TabBar {
 
     /// Lets the user type a name for a tab. An empty one gives the tab its own back.
     pub fn edit(&self, i: usize) {
-        self.finish_editing(true);
         let Some(tab) = self.ivars().tabs.borrow().get(i).cloned() else {
             return;
         };
+        let edited = self.ivars().editor.borrow().as_ref().map(|e| e.tab);
+        if edited == Some(tab.id) {
+            return;
+        }
+        self.finish_editing(true);
         let field = NSTextField::textFieldWithString(&NSString::from_str(&tab.label), self.mtm());
         field.setBezeled(false);
         field.setDrawsBackground(false);
@@ -328,6 +351,10 @@ impl TabBar {
         if let Some(window) = self.window() {
             window.makeFirstResponder(Some(&field));
         }
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.ivars().editor.borrow().is_some()
     }
 
     /// Keeps the field on its tab.
@@ -362,7 +389,10 @@ impl TabBar {
             if keep {
                 app.rename_tab(id, &name);
             }
-            app.focus_terminal();
+            // The editing also ends when something else takes the keyboard.
+            if app.is_keyboard_free() {
+                app.focus_terminal();
+            }
         });
     }
 
@@ -445,6 +475,11 @@ impl TabBar {
         let size = self.bounds().size;
         let w = ((self.right() - self.left()) / n).max(1.0);
         rect(self.left() + i as f64 * w, 0.0, w, size.height)
+    }
+
+    /// The part of a tab with the ×, or nothing.
+    fn close_width(&self, i: usize) -> f64 {
+        close_width(self.tab_rect(i).size.width, i == self.ivars().active.get())
     }
 
     /// The tab at a position. A lone title does not count as one.
@@ -568,8 +603,11 @@ impl TabBar {
                 );
             }
             draw_port(i, tab, moved);
-            if hover {
-                let close = rect(area.origin.x + 4.0, 0.0, CLOSE - 4.0, area.size.height);
+            let close = self.close_width(i);
+            if hover && close > 0.0 {
+                // A little to the right of the middle, as long as there is room for that.
+                let edge = close / 6.0;
+                let close = rect(area.origin.x + edge, 0.0, close - edge, area.size.height);
                 draw_text("×", &font(15.0, regular), &fg(0.8), center, close);
             } else if tab.mark {
                 let middle = area.size.height / 2.0;
@@ -605,5 +643,18 @@ mod tests {
         assert_eq!(port_text(&[]), None);
         assert_eq!(port_text(&[3000]).unwrap(), ":3000");
         assert_eq!(port_text(&[3000, 5173, 8080]).unwrap(), ":3000 +2");
+    }
+
+    #[test]
+    fn a_narrow_tab_closes_only_when_it_is_selected() {
+        for width in [CLOSE, 40.0, NARROW - 1.0] {
+            assert_eq!(close_width(width, false), 0.0);
+            let selected = close_width(width, true);
+            assert!(selected > 0.0 && selected <= width / 2.0, "{width}");
+        }
+        for is_selected in [false, true] {
+            assert_eq!(close_width(NARROW, is_selected), CLOSE);
+            assert_eq!(close_width(300.0, is_selected), CLOSE);
+        }
     }
 }

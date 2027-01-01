@@ -27,6 +27,8 @@ pub struct Context {
     pub source: Source,
     /// Not longer than useful.
     pub text: String,
+    /// The same without secrets, and how many are blacked out in it.
+    black: (String, usize),
     /// How many there were before it was shortened.
     pub lines: usize,
     pub directory: Option<PathBuf>,
@@ -58,11 +60,15 @@ impl Context {
     pub fn new(source: Source, text: &str) -> Context {
         let text = text.trim_end();
         let text = text.trim_start_matches(['\n', '\r']);
+        // What is left out can be what tells that the rest is a secret. So that comes first, and
+        // only once, since the text can be long and is shown again and again.
+        let (black, places) = secrets::black_out_ends(text, FIRST, LAST);
         // The command itself is not a part of its output.
         let command = usize::from(source == Source::Output);
         Context {
             source,
-            text: shorten(text),
+            text: shorten(text, &[]).0,
+            black: shorten(&black, &places),
             lines: text.lines().count().saturating_sub(command),
             directory: None,
             branch: None,
@@ -92,7 +98,11 @@ impl Context {
         black_out: bool,
         home: &Path,
     ) -> (String, usize) {
-        let mut message = String::new();
+        let without_secrets = |text: &str| match black_out {
+            true => secrets::black_out(text),
+            false => (text.into(), 0),
+        };
+        let (mut message, mut count) = (String::new(), 0);
         let mut place = Vec::new();
         if let Some(far) = &self.far {
             place.push(format!("Shell {far}"));
@@ -111,8 +121,10 @@ impl Context {
             place.push(format!("Kubernetes context {}", kube.label()));
         }
         if !place.is_empty() {
-            message += &place.join(", ");
+            let (place, secrets) = without_secrets(&place.join(", "));
+            message += &place;
             message += "\n\n";
+            count += secrets;
         }
         if parts.output && !self.text.is_empty() {
             message += match self.source {
@@ -120,16 +132,17 @@ impl Context {
                 Source::Output => "The last command in the terminal, and its output:\n",
                 Source::Screen => "On the screen of the terminal:\n",
             };
-            message += &self.text;
+            let (text, secrets) = match &self.black {
+                (text, secrets) if black_out => (text, *secrets),
+                _ => (&self.text, 0),
+            };
+            message += text;
             message += "\n\n";
+            count += secrets;
         }
-        message += "Question: ";
-        message += question;
-        let (mut message, count) = if black_out {
-            secrets::black_out(&message)
-        } else {
-            (message, 0)
-        };
+        let (question, secrets) = without_secrets(&format!("Question: {question}"));
+        message += &question;
+        count += secrets;
         if let Some(assistant) = rules {
             message += "\n\n";
             message += &self::rules(assistant);
@@ -172,6 +185,12 @@ All of this ends when the user goes on with this conversation in {} itself.",
     )
 }
 
+/// Where the rules begin in a message that has some. A line like their first one can be in the text
+/// from the terminal as well, but never below it.
+pub fn rules_in(message: &str) -> Option<usize> {
+    message.rfind("\n---\n")
+}
+
 /// A path the way people write it. It keeps the name of the user out of the question.
 pub fn below_home(path: &Path, home: &Path) -> String {
     match path.strip_prefix(home) {
@@ -184,9 +203,7 @@ pub fn below_home(path: &Path, home: &Path) -> String {
 /// The last command with its output. `entered` is the line that began it, which the shell may have
 /// shortened since. `None` if it is not there any more or has printed nothing.
 pub fn last_output(text: &str, entered: &str) -> Option<String> {
-    let entered = entered.trim_end();
-    let end = entered.char_indices().rev().nth(23).map_or(0, |(i, _)| i);
-    let end = entered[end..].trim_start();
+    let end = ending(entered);
     if end.is_empty() {
         return None;
     }
@@ -201,6 +218,13 @@ pub fn last_output(text: &str, entered: &str) -> Option<String> {
     let (start, below) = start?;
     let has_output = !text[below..].trim().is_empty();
     has_output.then(|| text[start..].into())
+}
+
+/// What is left at the end of a line with a command, even if the shell shortens its prompt.
+pub fn ending(entered: &str) -> &str {
+    let entered = entered.trim_end();
+    let end = entered.char_indices().rev().nth(23).map_or(0, |(i, _)| i);
+    entered[end..].trim_start()
 }
 
 /// The last line on the screen while a program on a server waits for one. There is no other way to
@@ -218,7 +242,8 @@ pub fn is_password_prompt(line: &str) -> bool {
     line.ends_with(':') && words.iter().any(|w| line.contains(w))
 }
 
-fn shorten(text: &str) -> String {
+/// Returns as well how many of the `places` are still in it.
+fn shorten(text: &str, places: &[usize]) -> (String, usize) {
     let cut = |line: &str| match line.char_indices().nth(LONG_LINE) {
         Some((i, _)) => format!("{}…", &line[..i]),
         None => line.trim_end().into(),
@@ -243,7 +268,18 @@ fn shorten(text: &str) -> String {
         result += "\n";
         result += &lines[last..].join("\n");
     }
-    result
+    let mut count = 0;
+    let mut places = places.iter().peekable();
+    let mut start = 0;
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let is_there = i < first.len() || i >= last;
+        while let Some(place) = places.next_if(|p| **p < start + line.len()) {
+            let end = lines[i].trim_end_matches('…').len();
+            count += usize::from(is_there && place - start < end);
+        }
+        start += line.len();
+    }
+    (result, count)
 }
 
 #[cfg(test)]
@@ -296,6 +332,7 @@ mod tests {
             "{text}"
         );
         assert_eq!(text.lines().count(), 201);
+        let shorten = |text: &str| super::shorten(text, &[]).0;
         assert_eq!(shorten("a\nb"), "a\nb");
         assert_eq!(shorten(""), "");
         let wide = vec!["x".repeat(5000); 100].join("\n");
@@ -335,6 +372,83 @@ mod tests {
         }
         for line in ["~ > ", "Password changed", "error: no such file:"] {
             assert!(!is_password_prompt(line), "{line}");
+        }
+    }
+
+    /// Everything that goes out for an output, and how many secrets were in it.
+    fn sent(output: &str) -> (String, usize) {
+        let context = Context::new(Source::Output, output);
+        context.message(Parts::default(), "why?", None, true, Path::new("/Users/me"))
+    }
+
+    #[test]
+    fn what_is_left_out_does_not_uncover_a_secret() {
+        let values: String = (100..400)
+            .map(|i| format!("  a{i}: bWFkZS11cA{i}==\n"))
+            .collect();
+        let secret = format!("$ kubectl get secret\ndata:\n{values}kind: Secret\ntype: Opaque\n");
+        let (text, count) = sent(&secret);
+        assert!(
+            text.contains("lines left out") && !text.contains("bWFkZS11cA"),
+            "{text}"
+        );
+        assert_eq!(count, text.matches(secrets::BLACK).count());
+        assert_eq!(count, 18 + 178);
+
+        // The key begins in the part that is left out.
+        let key = "madeUp/madeUp/madeUp/madeUp\n".repeat(30);
+        let key = format!("-----BEGIN PRIVATE KEY-----\n{key}-----END PRIVATE KEY-----\n");
+        for behind in [150, 165, 178, 200] {
+            let output = format!(
+                "$ ./show\n{}{key}{}",
+                "a\n".repeat(40),
+                "ok\n".repeat(behind)
+            );
+            let (text, count) = sent(&output);
+            assert!(!text.contains("madeUp"), "{behind}: {text}");
+            assert_eq!(count, text.matches(secrets::BLACK).count(), "{behind}");
+        }
+    }
+
+    #[test]
+    fn counts_only_the_secrets_that_are_sent() {
+        let line = |i| format!("PASSWORD=made-up-{i}\n");
+        let (text, count) = sent(&(0..1000).map(line).collect::<String>());
+        assert_eq!((count, text.matches(secrets::BLACK).count()), (200, 200));
+        // Behind the end of what is left of a long line, and a bar that only looks like one.
+        let wide = format!(
+            "{} password=made-up\n████████████ password=made-up",
+            "x ".repeat(600)
+        );
+        assert_eq!(sent(&wide).1, 1);
+        let context = Context::new(Source::Output, "password=made-up");
+        let question = "is password=also-made-up right?";
+        let home = Path::new("/Users/me");
+        assert_eq!(
+            context
+                .message(Parts::default(), question, None, true, home)
+                .1,
+            2
+        );
+        let nothing = Parts {
+            output: false,
+            ..Parts::default()
+        };
+        assert_eq!(context.message(nothing, question, None, true, home).1, 1);
+    }
+
+    #[test]
+    fn rules_are_below_everything_else() {
+        let context = Context::new(Source::Output, "$ cat all.yaml\nkind: A\n---\nkind: B");
+        let home = Path::new("/Users/me");
+        for assistant in Assistant::ALL {
+            let (text, _) = context.message(Parts::default(), "why?", Some(assistant), true, home);
+            let at = rules_in(&text).unwrap();
+            assert!(
+                text[at..].starts_with("\n---\nThis comes from Crust"),
+                "{}",
+                &text[at..]
+            );
         }
     }
 }

@@ -87,7 +87,7 @@ impl HomeChat {
         let sentence = self.waiting.take().unwrap_or_default();
         self.partial.clear();
         self.asking = None;
-        self.is_refused = failure == Some(Failure::Refused);
+        self.is_refused = matches!(failure, Some(Failure::Refused | Failure::Keychain));
         if let Some(Failure::GaveUp(_)) = failure {
             self.conversation = None;
         }
@@ -352,8 +352,12 @@ mod tests {
             ("esc", "close"),
         ];
         assert_eq!(keys(&chat), refused);
+        // A new token helps here as well.
         chat.submit(3);
-        chat.hear(3, Event::Failed(Failure::Lost));
+        chat.hear(3, Event::Failed(Failure::Keychain));
+        assert_eq!(keys(&chat), refused);
+        chat.submit(4);
+        chat.hear(4, Event::Failed(Failure::Lost));
         assert_eq!(keys(&chat), usual);
     }
 }

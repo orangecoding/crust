@@ -20,7 +20,7 @@ use crate::pods::{Act, Health, Ink, Place, Pod, PodList, inks};
 use crate::session::login_shell;
 use crate::theme::Theme;
 use crate::tour::Shown;
-use crate::ui::{self, bar_color, color, draw_text, height_of, mods, rect};
+use crate::ui::{self, bar_color, color, draw_text, height_of, is_command, mods, rect};
 use crate::view::set_pasteboard;
 
 /// Around everything, sideways and up.
@@ -56,8 +56,9 @@ pub struct Ivars {
     /// What can be clicked, and what the mouse is on.
     areas: RefCell<Vec<(NSRect, Act)>>,
     hover: Cell<Option<Act>>,
-    /// The config in the page.
+    /// The config in the page, and the theme its colors are from.
     shown: RefCell<String>,
+    painted: RefCell<Option<Theme>>,
 }
 
 struct Parts {
@@ -422,17 +423,9 @@ impl PodView {
 
     /// The next command would go somewhere else now, and so does the list.
     pub fn follow(&self, place: Option<Place>) {
-        let same = |list: &PodList, new: &Place| {
-            // The folder only matters for the way there.
-            let new = Place {
-                directory: list.place.directory.clone(),
-                ..new.clone()
-            };
-            list.place == new
-        };
         match place {
             _ if !self.has_own() => {}
-            Some(place) if self.own(|list| same(list, &place)) == Some(true) => {}
+            Some(place) if self.own(|list| list.place.is_same(&place)) == Some(true) => {}
             Some(place) => self.open(place),
             None => self.close(),
         }
@@ -633,9 +626,8 @@ impl PodView {
             }
             return is_return;
         }
-        let char = event.charactersIgnoringModifiers();
         // With something selected, the menu copies that.
-        let is_copy = char.is_some_and(|c| c.to_string() == "c")
+        let is_copy = is_command(event, "c")
             && NSTextInputClient::selectedRange(&**self.parts().page).length == 0;
         if is_copy {
             self.act(Act::Copy);
@@ -824,7 +816,9 @@ impl PodView {
             return;
         };
         let is_new = self.ivars().shown.replace(key.clone()) != key;
-        if is_new {
+        let theme = Some(app().settings().theme.clone());
+        let is_repainted = self.ivars().painted.replace(theme.clone()) != theme;
+        if is_new || is_repainted {
             let pieces = match &config.text {
                 Some(Ok(text)) => inks(text),
                 _ => vec![(text, Ink::Plain)],
@@ -841,8 +835,14 @@ impl PodView {
                 };
                 whole.appendAttributedString(&code(piece, 12.0, tint));
             }
+            let selected = page.selectedRanges();
             storage.setAttributedString(&whole);
-            page.setSelectedRange(NSRange::new(0, 0));
+            // In other colors it is still the same text.
+            if is_new {
+                page.setSelectedRange(NSRange::new(0, 0));
+            } else {
+                page.setSelectedRanges(&selected);
+            }
         }
         // SAFETY: It belongs to the view.
         if let Some(container) = unsafe { page.textContainer() } {

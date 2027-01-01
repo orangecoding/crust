@@ -3,9 +3,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
+use std::ptr::NonNull;
+use std::rc::Rc;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::NSObjectProtocol;
+use objc2::runtime::{Bool, NSObjectProtocol};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::*;
 use objc2_foundation::*;
@@ -176,17 +179,32 @@ impl Flow {
         self.manager.drawGlyphsForGlyphRange_atPoint(all, at);
     }
 
-    fn areas(&self) -> impl Iterator<Item = (NSRect, &Target)> {
-        self.links.iter().map(|(range, target)| {
+    /// Where the links are. One that goes on in the next line has an area in each of them, since a
+    /// single one would be as wide as the text and cover the words around it.
+    fn areas(&self) -> Vec<(NSRect, &Target)> {
+        // Nothing is selected.
+        let selected = NSRange::new(NSNotFound as usize, 0);
+        let mut all = Vec::new();
+        for (range, target) in &self.links {
             let glyphs = unsafe {
                 self.manager
                     .glyphRangeForCharacterRange_actualCharacterRange(*range, std::ptr::null_mut())
             };
-            let area = self
-                .manager
-                .boundingRectForGlyphRange_inTextContainer(glyphs, &self.container);
-            (area, target)
-        })
+            let areas = Rc::new(RefCell::new(Vec::new()));
+            let found = areas.clone();
+            let add = RcBlock::new(move |area: NSRect, _: NonNull<Bool>| {
+                found.borrow_mut().push(area);
+            });
+            self.manager
+                .enumerateEnclosingRectsForGlyphRange_withinSelectedGlyphRange_inTextContainer_usingBlock(
+                    glyphs,
+                    selected,
+                    &self.container,
+                    &add,
+                );
+            all.extend(areas.take().into_iter().map(|area| (area, target)));
+        }
+        all
     }
 }
 
@@ -354,16 +372,21 @@ impl AskPage {
         self.fill(width, colors, pieces)
     }
 
-    /// Shows what would be sent, exactly as it is, and returns how high that is.
-    pub fn show_message(&self, width: f64, colors: &Colors, message: &str) -> f64 {
+    /// Shows what would be sent, exactly as it is, and returns how high that is. `rules` is where
+    /// those begin, if there are any.
+    pub fn show_message(
+        &self,
+        width: f64,
+        colors: &Colors,
+        message: &str,
+        rules: Option<usize>,
+    ) -> f64 {
         let text = code_text(message, 12.0, &colors.text);
-        let whole = NSString::from_str(message);
         let tint = |range: NSRange, color: &NSColor| tint(&text, range, color);
         // The rules are always the same, and not what one wants to look at.
-        let rules = whole.rangeOfString(ns_string!("\n---\n"));
-        if rules.length > 0 {
-            let rest = NSRange::new(rules.location, whole.length() - rules.location);
-            tint(rest, &colors.grey);
+        if let Some((above, rules)) = rules.and_then(|at| message.split_at_checked(at)) {
+            let length = |text: &str| text.encode_utf16().count();
+            tint(NSRange::new(length(above), length(rules)), &colors.grey);
         }
         // The same goes for where one is.
         if let Some((place, _)) = message.split_once("\n\n")
@@ -558,4 +581,61 @@ fn underline(text: &NSMutableAttributedString, range: NSRange, color: &NSColor) 
     tint(text, range, color);
     // SAFETY: The attribute gets a value of the type it is documented with.
     unsafe { text.addAttribute_value_range(NSUnderlineStyleAttributeName, &style, range) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_in_two_lines_does_not_cover_the_words_around_it() {
+        let span = |text: &str, link: Option<&str>| Span {
+            text: text.into(),
+            link: link.map(String::from),
+            ..Span::default()
+        };
+        let address = "https://example.com/a";
+        let spans = [
+            span("The reason is in the documentation, which you find ", None),
+            span(
+                "in the chapter on the scheduler and its queues",
+                Some(address),
+            ),
+            span(" together with an example. Short: ", None),
+            span("here", Some(address)),
+        ];
+        let look = Look {
+            size: 14.0,
+            strong: false,
+            above: 0.0,
+            spacing: 4.0,
+        };
+        let (text, ranges) = paragraph(false, &spans, look, &NSColor::blackColor());
+        let flow = Flow::new(&text, 420.0, find_links(&spans, &ranges, None));
+        let areas: Vec<NSRect> = flow.areas().into_iter().map(|a| a.0).collect();
+        assert_eq!(areas.len(), 3, "{areas:?}");
+
+        // Whether a click into the middle of a letter opens something.
+        let linked = |i: usize| {
+            let letter = NSRange::new(i, 1);
+            let manager = &flow.manager;
+            let glyph = unsafe {
+                manager
+                    .glyphRangeForCharacterRange_actualCharacterRange(letter, std::ptr::null_mut())
+            };
+            let area = manager.boundingRectForGlyphRange_inTextContainer(glyph, &flow.container);
+            let middle = NSPoint::new(
+                area.origin.x + area.size.width / 2.0,
+                area.origin.y + area.size.height / 2.0,
+            );
+            areas.iter().any(|a| NSPointInRect(middle, *a))
+        };
+        let text = text.string().to_string();
+        for (i, c) in text.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+            let is_link = [&ranges[1], &ranges[3]]
+                .iter()
+                .any(|r| (r.location..r.location + r.length).contains(&i));
+            assert_eq!(linked(i), is_link, "{c} at {i}: {areas:?}");
+        }
+    }
 }

@@ -61,12 +61,24 @@ fn terminal(pid: i32) -> Option<u32> {
 }
 
 fn list(kind: u32, value: u32) -> Vec<i32> {
-    let mut pids = [0i32; 256];
-    let size = mem::size_of_val(&pids) as i32;
-    let used = unsafe { libc::proc_listpids(kind, value, pids.as_mut_ptr().cast(), size) };
-    let count = used.max(0) as usize / mem::size_of::<i32>();
-    let pids = &pids[..count.min(pids.len())];
-    pids.iter().copied().filter(|p| *p > 0).collect()
+    let ask = |pids: &mut [i32]| {
+        let size = mem::size_of_val(pids) as i32;
+        let used = unsafe { libc::proc_listpids(kind, value, pids.as_mut_ptr().cast(), size) };
+        used.max(0) as usize / mem::size_of::<i32>()
+    };
+    let room = unsafe { libc::proc_listpids(kind, value, std::ptr::null_mut(), 0) };
+    let mut pids = vec![0; room.max(0) as usize / mem::size_of::<i32>()];
+    loop {
+        let count = ask(&mut pids);
+        // If it is full, there are more by now.
+        if count < pids.len() || pids.is_empty() {
+            pids.truncate(count);
+            break;
+        }
+        pids.resize(count * 2, 0);
+    }
+    pids.retain(|p| *p > 0);
+    pids
 }
 
 fn ports_of(pid: i32) -> Vec<u16> {
@@ -142,5 +154,24 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(listening(-1), []);
+    }
+
+    #[test]
+    fn finds_all_of_very_many() {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        let script = "i=0; while [ $i -lt 300 ]; do sleep 20 & i=$((i+1)); done; echo; wait";
+        let mut shell = std::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = shell.id() as i32;
+        shell.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+        let found = list(PROC_PPID_ONLY, group as u32).len();
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        shell.wait().unwrap();
+        assert_eq!(found, 300);
     }
 }

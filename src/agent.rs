@@ -21,6 +21,8 @@ use crate::limits::{self, Assistant, member, text};
 const PATIENCE: u32 = 300;
 /// So long a program that is called off may take to end by itself.
 const MERCY: Duration = Duration::from_millis(500);
+/// A folder that is empty on every Mac, and whose name tells nobody anything.
+const NOWHERE: &str = "/var/empty";
 
 #[derive(Clone, Debug)]
 pub struct Question {
@@ -125,6 +127,8 @@ fn command(question: &Question, slim: bool) -> Command {
                 .arg("--include-partial-messages")
                 // Nothing the folder brings along has a say in this.
                 .env("CLAUDE_CODE_SAFE_MODE", "1")
+                // It would add the branch, the changed files and the last commits.
+                .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1")
                 .env("DISABLE_AUTOUPDATER", "1")
                 // Otherwise it would think that it runs inside of another one.
                 .env_remove("CLAUDECODE");
@@ -275,15 +279,16 @@ impl Reader {
                 }
             }
             Some("result") => {
-                let result = text(line, "result").unwrap_or_default();
+                let result = text(line, "result").filter(|r| !r.is_empty());
                 let failed = member(line, "is_error").and_then(|e| e.downcast::<NSNumber>().ok());
-                if failed.is_some_and(|f| f.boolValue()) || result.is_empty() {
-                    let reason = Some(result).filter(|r| !r.is_empty());
-                    let kind = text(line, "subtype").unwrap_or_default();
-                    self.failed = Some(reason.unwrap_or(format!("No answer ({kind})")));
-                } else {
+                let failed = failed.is_some_and(|f| f.boolValue());
+                if let Some(result) = result.clone().filter(|_| !failed) {
                     self.done = true;
                     events.push(Event::Text(result));
+                } else {
+                    let kind = text(line, "subtype").unwrap_or_default();
+                    let reason = result.or_else(|| first_error(line));
+                    self.failed = Some(reason.unwrap_or(format!("No answer ({kind})")));
                 }
             }
             _ => {}
@@ -318,10 +323,19 @@ impl Reader {
     }
 }
 
-/// Where conversations of a tab are kept: in its folder, as long as that exists.
-pub fn place(directory: Option<PathBuf>, home: &Path) -> PathBuf {
+/// Why Claude Code has not even begun, for example because the conversation is gone. That comes
+/// without a text.
+fn first_error(line: &AnyObject) -> Option<String> {
+    let errors = member(line, "errors")?.downcast::<NSArray>().ok()?;
+    let first = errors.firstObject()?.downcast::<NSString>().ok()?;
+    Some(first.to_string())
+}
+
+/// Where a conversation is kept: in the folder of the tab, as long as that exists. The assistant
+/// tells the name of the folder by itself, so without one that may be known it gets another.
+pub fn place(directory: Option<&Path>) -> PathBuf {
     let directory = directory.filter(|d| d.is_dir());
-    directory.unwrap_or_else(|| home.to_path_buf())
+    directory.unwrap_or(Path::new(NOWHERE)).into()
 }
 
 #[cfg(test)]
@@ -347,6 +361,9 @@ mod tests {
     }
 
     fn start(question: Question) -> (Asking, Receiver<Event>) {
+        // The first one in a process to ask for the time zone prepares something that a fork on
+        // another thread must not find half done. In the app that has long happened.
+        unsafe { libc::tzset() };
         let (sender, events) = channel();
         let asking = Asking::new(question, move |e| {
             let _ = sender.send(e);
@@ -371,7 +388,7 @@ mod tests {
 echo '{"type":"system","subtype":"init","session_id":"5f0c-1"}'
 echo '{"type":"stream_event","session_id":"5f0c-1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Beca"}}}'
 echo '{"type":"stream_event","session_id":"5f0c-1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"use"}}}'
-echo "$asked $PWD $* $CLAUDE_CODE_SAFE_MODE" > "$0.called"
+echo "$asked $PWD $* $CLAUDE_CODE_SAFE_MODE $CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS" > "$0.called"
 echo '{"type":"result","subtype":"success","is_error":false,"result":"Because."}'"#;
         let mut q = question("claude", Assistant::Claude, script);
         q.conversation = Some("5f0c-1".into());
@@ -393,7 +410,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Because."}
         let called = std::fs::read_to_string(called).unwrap();
         let start = format!("why? {} -p --tools  --strict", place.display());
         assert!(called.starts_with(&start), "{called}");
-        assert!(called.ends_with("--resume 5f0c-1 1\n"), "{called}");
+        assert!(called.ends_with("--resume 5f0c-1 1 1\n"), "{called}");
         let _ = std::fs::remove_dir_all(place);
     }
 
@@ -432,6 +449,11 @@ echo '{"type":"turn.failed","error":{"message":"limit reached"}}'"#;
         assert_eq!(reason("silent", "exit 0"), "It ended without an answer");
         let login = r#"echo '{"type":"result","is_error":true,"result":"Please run /login","session_id":"$(rm a)"}'"#;
         assert_eq!(reason("login", login), "Please run /login");
+        let errors = r#"echo '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"1","errors":["No conversation found with session ID: 1","more"]}'"#;
+        let wanted = "No conversation found with session ID: 1";
+        assert_eq!(reason("errors", errors), wanted);
+        let silent = r#"echo '{"type":"result","subtype":"error_max_turns","errors":[]}'"#;
+        assert_eq!(reason("no-errors", silent), "No answer (error_max_turns)");
         let mut nowhere = question("nowhere", Assistant::Claude, "");
         nowhere.program = "/no/such/program".into();
         let events = all(nowhere);
@@ -471,5 +493,14 @@ echo '{"type":"result","is_error":false,"result":"Because"}'"#;
         assert!(!is_there());
         assert!(events.recv_timeout(Duration::from_secs(5)).is_err());
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn only_folders_that_exist_are_told() {
+        assert_eq!(place(Some(Path::new("/usr"))), Path::new("/usr"));
+        for nowhere in [place(None), place(Some(Path::new("/no/such/folder")))] {
+            assert_eq!(nowhere, Path::new("/var/empty"));
+            assert_eq!(std::fs::read_dir(nowhere).unwrap().count(), 0);
+        }
     }
 }
